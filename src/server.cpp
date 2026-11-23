@@ -178,6 +178,11 @@ class ServerCore {
       }
     }
 
+    // The acceptor and the workers test the stop flag under queue_mutex_ before
+    // they wait. Passing through that mutex after the flag is set keeps the
+    // notifications from falling between a thread's test and its wait, where
+    // they were lost and the thread was joined forever.
+    { std::lock_guard<std::mutex> guard(queue_mutex_); }
     queue_ready_.notify_all();
     queue_space_.notify_all();
 
