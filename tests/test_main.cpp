@@ -1,6 +1,7 @@
 // Control Plane Epoch 1.0.0 - Summon Software Labs
 // Test entry point. The runner accepts --filter=<substring> and
-// --skip=<substring>; no timeout option exists and none is honoured.
+// --skip=<substring>, or --case <name> for one case; no timeout option exists and
+// none is honoured.
 #include <exception>
 #include <iostream>
 #include <string>
@@ -8,6 +9,9 @@
 #include "test_harness.hpp"
 
 int main(int argc, char** argv) {
+  if (argc == 3 && std::string(argv[1]) == "--case") {
+    return cpe_test::run_case(argv[2]);
+  }
   std::string filter;
   std::string skip;
   for (int index = 1; index < argc; ++index) {

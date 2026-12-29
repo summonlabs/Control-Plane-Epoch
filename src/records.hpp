@@ -121,9 +121,9 @@ struct IdempotencyData {
   Sha256Digest command_digest;
   std::vector<std::byte> result_blob;
 
-  /// Order in which this process recorded the outcome; 0 for an outcome read
-  /// from a durable generation. Never encoded: it only decides which outcome
-  /// leaves a full window first.
+  /// Mutation sequence of the outcome; 0 while an outcome read from a durable
+  /// generation has not been examined, or cannot be decoded. Never encoded: it
+  /// only decides which outcome leaves a full window first.
   std::uint64_t arrival = 0;
 };
 

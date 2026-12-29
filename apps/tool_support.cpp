@@ -2,10 +2,9 @@
 // Shared helpers for the first-party tools.
 #include "tool_support.hpp"
 
-#include <cstdio>
-#include <cstdlib>
 #include <iostream>
 #include <string>
+#include <system_error>
 
 #include "arguments.hpp"
 
@@ -41,6 +40,38 @@ int report_failure(const dccp::epoch::EpochError& error) {
   print_line("failure code=" + std::string(error.explanation().token()) + " detail=" +
              (error.explanation().detail().empty() ? std::string("-") : error.explanation().detail()));
   return exit_infrastructure;
+}
+
+int finish(int exit_code) {
+  std::cout.flush();
+  if (std::cout.fail()) {
+    std::cerr << "failure: standard output could not be written\n";
+    return exit_infrastructure;
+  }
+  return exit_code;
+}
+
+void check_revocation_target(const Arguments& arguments, const std::string& target) {
+  if (target != "controller" && target != "grant") {
+    throw UsageError("--target must be controller or grant");
+  }
+  if (target == "grant" && !arguments.has("grant")) {
+    throw UsageError("--grant is required for --target grant");
+  }
+  if (target != "grant" && arguments.has("grant")) {
+    throw UsageError("--grant is used with --target grant only");
+  }
+  if (target != "controller" && arguments.has("through")) {
+    throw UsageError("--through is used with --target controller only");
+  }
+}
+
+bool store_present(const std::filesystem::path& directory) {
+  using dccp::epoch::StoreLayout;
+  std::error_code error;
+  return std::filesystem::exists(directory / std::string(StoreLayout::snapshot_file), error) ||
+         std::filesystem::exists(directory / std::string(StoreLayout::previous_snapshot_file), error) ||
+         std::filesystem::exists(directory / std::string(StoreLayout::floor_file), error);
 }
 
 std::string bool_token(bool value) { return value ? "true" : "false"; }
@@ -101,13 +132,14 @@ std::optional<std::string> read_stdin_line() {
   return line;
 }
 
-void await_stdin_trigger() {
+bool await_stdin_trigger() {
   print_line("controller-awaiting-trigger");
   const std::optional<std::string> line = read_stdin_line();
   if (!line.has_value()) {
     print_line("controller-trigger-eof");
-    std::exit(exit_ok);
+    return false;
   }
+  return true;
 }
 
 }  // namespace cpe_app

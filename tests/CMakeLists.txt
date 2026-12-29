@@ -61,3 +61,31 @@ if(CONTROL_PLANE_EPOCH_BUILD_PROCESS_TESTS AND CONTROL_PLANE_EPOCH_BUILD_APPS)
 endif()
 
 add_test(NAME control_plane_epoch_tests COMMAND control_plane_epoch_tests)
+
+# One program per subject of the README. Those that look inside the library use the
+# internal headers like the corruption suite above; tool and process start the programs.
+foreach(subject open commit recovery image values model commands server network wire token tool process)
+  set(contract_target test_contract_${subject})
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contract/${contract_target}.cpp")
+    continue()
+  endif()
+  if(subject MATCHES "^(tool|process)$" AND
+     NOT (CONTROL_PLANE_EPOCH_BUILD_PROCESS_TESTS AND CONTROL_PLANE_EPOCH_BUILD_APPS))
+    continue()
+  endif()
+  add_executable(${contract_target} contract/${contract_target}.cpp contract/end_children.cpp test_main.cpp)
+  target_link_libraries(${contract_target} PRIVATE control_plane_epoch_test_support)
+  control_plane_epoch_apply_warnings(${contract_target})
+  if(BUILD_SHARED_LIBS)
+    target_compile_definitions(${contract_target} PRIVATE CONTROL_PLANE_EPOCH_SHARED_LIBRARY)
+  endif()
+  if(CONTROL_PLANE_EPOCH_BUILD_PROCESS_TESTS AND CONTROL_PLANE_EPOCH_BUILD_APPS)
+    target_compile_definitions(${contract_target} PRIVATE
+      "CONTROL_PLANE_EPOCH_AUTHORITY_EXE=\"$<TARGET_FILE:control-plane-epoch-authority>\""
+      "CONTROL_PLANE_EPOCH_CONTROLLER_EXE=\"$<TARGET_FILE:control-plane-epoch-controller>\""
+      "CONTROL_PLANE_EPOCH_CLI_EXE=\"$<TARGET_FILE:control-plane-epoch-cli>\"")
+    add_dependencies(${contract_target}
+      control-plane-epoch-authority control-plane-epoch-controller control-plane-epoch-cli)
+  endif()
+  add_test(NAME ${contract_target} COMMAND ${contract_target})
+endforeach()

@@ -50,8 +50,22 @@ ProvenanceSourceKind ProvenanceInput::kind() const {
 }
 
 Result<ProvenanceInput> ProvenanceInput::create(ProvenanceSourceKind kind, ProvenanceSourceId source,                                                std::optional<ExternalRef> external, std::string_view note) {
+  // Whatever is accepted here is persisted, so it must be something the reader of
+  // a durable generation accepts: one unknown kind or one empty external
+  // reference would make the whole store unreadable.
+  if (static_cast<std::uint32_t>(kind) == 0 || static_cast<std::uint32_t>(kind) > max_provenance_source_kind) {
+    return Explanation(ErrorCode::InvalidArgument,
+                       "the provenance source kind " + std::to_string(static_cast<std::uint32_t>(kind)) +
+                           " is outside its domain");
+  }
   if (source.empty()) {
     return Explanation(ErrorCode::IdentifierEmpty, "provenance source is empty");
+  }
+  if (external.has_value()) {
+    Result<ExternalRef> validated_external = ExternalRef::parse(external->kind(), external->value());
+    if (!validated_external.has_value()) {
+      return validated_external.rejection();
+    }
   }
   Result<std::string> validated_note = validate_text(note, max_note_length, "provenance note");
   if (!validated_note.has_value()) {

@@ -33,7 +33,6 @@ using dccp::epoch::detail::Payload;
 constexpr std::size_t kVersionOffset = 4;
 constexpr std::size_t kTypeOffset = 6;
 constexpr std::size_t kFlagsOffset = 8;
-constexpr std::size_t kRequestIdOffset = 12;
 constexpr std::size_t kLengthOffset = 20;
 constexpr std::size_t kDigestOffset = 24;
 

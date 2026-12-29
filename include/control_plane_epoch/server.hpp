@@ -85,7 +85,7 @@ class ServerAccounting {
 class EpochAuthorityServer {
  public:
   /// Binds and listens. Throws EpochError(ListenFailed) when the address is
-  /// unusable, or EpochError(InvalidArgument) when an option exceeds a bound.
+  /// unusable, or EpochError(InvalidOption) when an option exceeds a bound.
   EpochAuthorityServer(ControlPlaneEpochAuthority& authority, ServerOptions options);
   ~EpochAuthorityServer();
 
@@ -97,17 +97,21 @@ class EpochAuthorityServer {
   /// "address:port" of the bound listener, as clients should connect to it.
   [[nodiscard]] std::string endpoint() const;
 
-  /// Starts the worker pool. Idempotent.
+  /// Starts the worker pool. Idempotent. A runtime that has been stopped has
+  /// given its listener up and does not start again.
   void start();
 
   /// Accepts and serves connections in the calling thread until the served
   /// request count reaches max_requests (0 means "no bound") or stop() is
-  /// requested. Returns the number of requests served by this call.
+  /// requested. Returns the number of requests served by this call. A request
+  /// beyond the bound is not started: it waits for the next call, or is answered
+  /// with ErrorCode::ServerStopping by stop().
   std::uint64_t accept_until(std::uint64_t max_requests);
 
   /// Signals shutdown, closes the listener, shuts down active sessions, and
   /// joins every worker. Idempotent and safe to call from any thread other than
-  /// a worker. Never called while holding authority state, because workers may
+  /// a worker; every caller returns only once the runtime has stopped. Never
+  /// called while holding authority state, because workers may
   /// be waiting on the authority mutex.
   void stop() noexcept;
 

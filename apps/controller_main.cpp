@@ -6,11 +6,15 @@
 // persists tokens locally so that a restarted process can demonstrate that
 // reloaded local state is not authority. It never bypasses an authority check:
 // every mutation it performs is sponsored by a token the authority issued.
-#include <cstdlib>
+#include <cstdint>
 #include <exception>
+#include <initializer_list>
 #include <iostream>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include "control_plane_epoch/control_plane_epoch.hpp"
 
@@ -35,6 +39,7 @@ constexpr const char* kUsage =
     "  --through N               highest incarnation fenced (revoke)\n"
     "  --grant N                 grant being revoked (revoke)\n"
     "  --class CLASS             mutation | observation (default mutation)\n"
+    "  --reason REASON           recorded reason (advance, revoke; default operator_request)\n"
     "  --epoch N                 expected epoch (advance) or producing epoch (qualify)\n"
     "  --incarnation HEX         incarnation identity (qualify)\n"
     "  --digest HEX              content digest (qualify)\n"
@@ -47,9 +52,8 @@ constexpr const char* kUsage =
 }
 
 [[nodiscard]] std::string require_scope(const cpe_app::Arguments& arguments) {
-  const std::optional<std::string> scope = arguments.get("scope");
-  if (scope.has_value()) {
-    return *scope;
+  if (arguments.has("scope")) {
+    return arguments.require("scope");
   }
   const std::vector<std::string> scopes = arguments.require_list("scopes");
   if (scopes.size() != 1) {
@@ -58,17 +62,68 @@ constexpr const char* kUsage =
   return scopes.front();
 }
 
-}  // namespace
+/// Checks the whole command line before the authority is contacted, so that a
+/// wrong one changes nothing there.
+void check_command_line(const cpe_app::Arguments& arguments, const std::string& action) {
+  std::vector<std::string_view> required{"endpoint", "controller", "action"};
+  std::vector<std::string_view> optional{"source", "await-stdin"};
+  const auto needs = [&required](std::initializer_list<std::string_view> names) {
+    required.insert(required.end(), names);
+  };
+  const auto may_have = [&optional](std::initializer_list<std::string_view> names) {
+    optional.insert(optional.end(), names);
+  };
+  if (action == "acquire") {
+    needs({"scopes"});
+    may_have({"class", "sponsor-file", "save-token", "persist-local"});
+  } else if (action == "validate") {
+    needs({"token-file"});
+    may_have({"scope", "scopes", "class"});
+  } else if (action == "mutate") {
+    needs({"token-file"});
+    may_have({"scope", "scopes"});
+  } else if (action == "advance") {
+    needs({"token-file", "epoch"});
+    may_have({"reason"});
+  } else if (action == "revoke") {
+    needs({"token-file", "target-controller"});
+    may_have({"target", "through", "grant", "reason"});
+  } else if (action == "qualify") {
+    needs({"epoch", "incarnation", "digest"});
+    may_have({"scope", "scopes"});
+  } else if (action != "register" && action != "status") {
+    throw cpe_app::UsageError("unknown --action '" + action + "'");
+  }
+  arguments.expect(required, optional, 0);
 
-int main(int argc, char** argv) {
+  for (const std::string_view number : {"epoch", "through", "grant"}) {
+    (void)arguments.get_unsigned(number);
+  }
+  if (action == "acquire") {
+    (void)arguments.require_list("scopes");
+  }
+  if (action == "validate" || action == "mutate" || action == "qualify") {
+    (void)arguments.at_most_one_of("scope", "scopes");
+    (void)require_scope(arguments);
+  }
+  if (action == "revoke") {
+    cpe_app::check_revocation_target(arguments,
+                                     arguments.has("target") ? arguments.require("target") : std::string("controller"));
+  }
+}
+
+int run(int argc, const char* const* argv) {
   using namespace dccp::epoch;
 
   try {
-    const cpe_app::Arguments arguments = cpe_app::Arguments::parse(argc, argv);
+    const cpe_app::Arguments arguments = cpe_app::Arguments::from_command_line(argc, argv);
     if (arguments.has("help")) {
       std::cout << kUsage;
       return cpe_app::exit_ok;
     }
+
+    const std::string action = arguments.require("action");
+    check_command_line(arguments, action);
 
     ClientOptions options;
     const cpe_app::Endpoint endpoint = cpe_app::parse_endpoint(arguments.require("endpoint"));
@@ -90,11 +145,9 @@ int main(int argc, char** argv) {
     EpochAuthorityClient client(options);
     cpe_app::print_line("controller-endpoint " + client.endpoint().to_string());
 
-    if (arguments.has("await-stdin")) {
-      cpe_app::await_stdin_trigger();
+    if (arguments.has("await-stdin") && !cpe_app::await_stdin_trigger()) {
+      return cpe_app::exit_infrastructure;  // the action was not performed
     }
-
-    const std::string action = arguments.require("action");
 
     if (action == "register") {
       RegisterControllerRequest request;
@@ -114,17 +167,11 @@ int main(int argc, char** argv) {
     }
 
     if (action == "acquire") {
-      RegisterControllerRequest register_request;
-      register_request.controller = controller.value();
-      register_request.provenance = provenance.value();
-      Result<ControllerRegistration> registration = client.register_controller(std::move(register_request));
-      if (!registration.has_value()) {
-        return cpe_app::report_rejection(registration.rejection());
-      }
-
+      // Registering supersedes the incarnation this controller has now and fences
+      // its authority for good. Everything the acquisition needs is therefore
+      // complete before the registration.
       AcquireAuthorityRequest request;
       request.controller = controller.value();
-      request.incarnation = registration.value().incarnation_id();
       request.provenance = provenance.value();
       if (arguments.has("class")) {
         Result<AuthorityClass> parsed = parse_authority_class(arguments.require("class"));
@@ -155,6 +202,15 @@ int main(int argc, char** argv) {
         request.sponsor = sponsor.move_value();
       }
 
+      RegisterControllerRequest register_request;
+      register_request.controller = controller.value();
+      register_request.provenance = provenance.value();
+      Result<ControllerRegistration> registration = client.register_controller(std::move(register_request));
+      if (!registration.has_value()) {
+        return cpe_app::report_rejection(registration.rejection());
+      }
+
+      request.incarnation = registration.value().incarnation_id();
       Result<AuthorityGrantView> grant = client.acquire_authority(std::move(request));
       if (!grant.has_value()) {
         return cpe_app::report_rejection(grant.rejection());
@@ -174,23 +230,39 @@ int main(int argc, char** argv) {
       cpe_app::print_line(line);
       cpe_app::print_field("authority-token", token_text);
 
-      for (const std::string& path : {"save-token", "persist-local"}) {
-        if (arguments.has(path)) {
-          cpe_app::Arguments::write_argument_file(arguments.require(path), token_text);
-          cpe_app::print_field("authority-token-file", arguments.require(path));
+      for (const std::string_view option : {"save-token", "persist-local"}) {
+        if (arguments.has(option)) {
+          cpe_app::Arguments::write_argument_file(arguments.require(option), token_text);
+          cpe_app::print_field("authority-token-file", arguments.require(option));
         }
       }
       return cpe_app::exit_ok;
     }
 
     if (action == "validate") {
-      Result<MutationAuthority> token = load_token(arguments.require("token-file"));
-      if (!token.has_value()) {
-        return cpe_app::report_rejection(token.rejection());
-      }
       Result<ScopeName> scope = ScopeName::parse(require_scope(arguments), "scope name");
       if (!scope.has_value()) {
         return cpe_app::report_rejection(scope.rejection());
+      }
+      AuthorityClass authority_class = AuthorityClass::Mutation;
+      if (arguments.has("class")) {
+        Result<AuthorityClass> parsed = parse_authority_class(arguments.require("class"));
+        if (!parsed.has_value()) {
+          return cpe_app::report_rejection(parsed.rejection());
+        }
+        authority_class = parsed.value();
+      }
+      if (authority_class == AuthorityClass::Observation) {
+        Result<ObservationAuthority> observation = ObservationAuthority::parse(
+            cpe_app::Arguments::read_argument_file(arguments.require("token-file")));
+        if (!observation.has_value()) {
+          return cpe_app::report_rejection(observation.rejection());
+        }
+        return cpe_app::report_rejection(client.validate_observation(observation.value(), scope.value()));
+      }
+      Result<MutationAuthority> token = load_token(arguments.require("token-file"));
+      if (!token.has_value()) {
+        return cpe_app::report_rejection(token.rejection());
       }
       return cpe_app::report_rejection(client.validate_mutation(token.value(), scope.value()));
     }
@@ -391,3 +463,6 @@ int main(int argc, char** argv) {
   }
 }
 
+}  // namespace
+
+int main(int argc, char** argv) { return cpe_app::finish(run(argc, argv)); }

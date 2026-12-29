@@ -3,6 +3,8 @@
 // mapping, endpoint parsing, and provenance construction.
 #pragma once
 
+#include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -10,6 +12,8 @@
 #include <vector>
 
 #include "control_plane_epoch/control_plane_epoch.hpp"
+
+#include "arguments.hpp"
 
 namespace cpe_app {
 
@@ -34,6 +38,20 @@ void print_line(std::string_view text);
 int report_rejection(const dccp::epoch::Explanation& explanation);
 int report_rejection(const dccp::epoch::ValidationOutcome& outcome);
 int report_failure(const dccp::epoch::EpochError& error);
+
+/// Ends a tool. A result that could not be written to standard output is an I/O
+/// failure, whatever the command itself did.
+[[nodiscard]] int finish(int exit_code);
+
+/// Refuses a revocation target that does not fit the other options: --grant names
+/// one grant and belongs to the grant target, --through belongs to the controller
+/// target. Ignoring one of them would fence something else than was asked for.
+void check_revocation_target(const Arguments& arguments, const std::string& target);
+
+/// True when the directory holds a file of an authority store. Commands that need
+/// a domain ask first, so that a wrong --store path is refused without creating a
+/// directory or a lock file there.
+[[nodiscard]] bool store_present(const std::filesystem::path& directory);
 
 [[nodiscard]] std::string bool_token(bool value);
 [[nodiscard]] std::string digest_or_dash(const dccp::epoch::Sha256Digest& digest);
@@ -60,7 +78,8 @@ struct Endpoint {
 
 /// Blocks until one line has been read from standard input. Used by the
 /// controller tool to hold a token across an externally triggered state change
-/// without relying on a timer.
-void await_stdin_trigger();
+/// without relying on a timer. Returns false when standard input ended without
+/// that line.
+[[nodiscard]] bool await_stdin_trigger();
 
 }  // namespace cpe_app

@@ -110,7 +110,10 @@ Result<std::string> validate_text(std::string_view text, std::size_t max_length,
   }
   for (std::size_t index = 0; index < text.size(); ++index) {
     const auto value = static_cast<unsigned char>(text[index]);
-    if (value < 0x20u || value == 0x7Fu) {
+    // The C1 controls U+0080..U+009F are encoded as 0xC2 0x80..0xC2 0x9F.
+    const bool c1_control = value == 0xC2u && index + 1 < text.size() &&
+                            static_cast<unsigned char>(text[index + 1]) < 0xA0u;
+    if (value < 0x20u || value == 0x7Fu || c1_control) {
       return Explanation(ErrorCode::TextControlCharacter,
                          std::string(what) + " contains a control character " + describe_offset(index));
     }

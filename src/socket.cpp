@@ -3,8 +3,11 @@
 #include "socket.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <mutex>
 #include <system_error>
+#include <thread>
 
 #include "control_plane_epoch/error.hpp"
 
@@ -20,6 +23,7 @@
 #else
 #include <arpa/inet.h>
 #include <cerrno>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -37,6 +41,19 @@ constexpr NativeSocket kInvalidSocket = INVALID_SOCKET;
 #else
 using NativeSocket = int;
 constexpr NativeSocket kInvalidSocket = -1;
+#endif
+
+/// How long one wait lasts before a stop request is looked for again.
+constexpr std::uint32_t kStopCheckMilliseconds = 50;
+
+/// Waits without any progress after which a stopping runtime gives up on a peer
+/// that does not read its answer.
+constexpr int kStalledSendWaits = 20;
+
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;  // a vanished peer is an error, not a SIGPIPE
+#else
+constexpr int kSendFlags = 0;
 #endif
 
 std::once_flag g_init_once;
@@ -77,6 +94,65 @@ void close_native(std::intptr_t handle) noexcept {
 #endif
 }
 
+[[nodiscard]] bool would_block(int error) noexcept {
+#if defined(_WIN32)
+  return error == WSAEWOULDBLOCK;
+#else
+  return error == EAGAIN || error == EWOULDBLOCK;
+#endif
+}
+
+void set_blocking(NativeSocket socket, bool blocking) noexcept {
+#if defined(_WIN32)
+  u_long mode = blocking ? 0 : 1;
+  ::ioctlsocket(socket, static_cast<long>(FIONBIO), &mode);
+#else
+  const int flags = ::fcntl(socket, F_GETFL, 0);
+  if (flags >= 0) {
+    ::fcntl(socket, F_SETFL, blocking ? (flags & ~O_NONBLOCK) : (flags | O_NONBLOCK));
+  }
+#endif
+}
+
+/// Keeps a socket out of the child processes of this process. An inherited
+/// listener would hold its port, and an inherited connection would stay open,
+/// after this process has closed them.
+void keep_from_children(NativeSocket socket) noexcept {
+#if defined(_WIN32)
+  ::SetHandleInformation(reinterpret_cast<HANDLE>(socket), HANDLE_FLAG_INHERIT, 0);
+#else
+  ::fcntl(socket, F_SETFD, FD_CLOEXEC);
+#if defined(SO_NOSIGPIPE)
+  int enabled = 1;
+  ::setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+#endif
+#endif
+}
+
+void pause_for(std::uint32_t milliseconds) {
+  std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+}
+
+/// Waits until the socket is ready or the budget expires. A failing wait takes
+/// its budget as well, so that no caller can spin on it.
+[[nodiscard]] bool wait_ready(NativeSocket socket, bool to_send, std::uint32_t milliseconds) {
+#if defined(_WIN32)
+  WSAPOLLFD descriptor{};
+  descriptor.fd = socket;
+  descriptor.events = to_send ? POLLWRNORM : POLLRDNORM;
+  const int ready = ::WSAPoll(&descriptor, 1, static_cast<INT>(milliseconds));
+#else
+  pollfd descriptor{};
+  descriptor.fd = socket;
+  descriptor.events = to_send ? POLLOUT : POLLIN;
+  const int ready = ::poll(&descriptor, 1, static_cast<int>(milliseconds));
+#endif
+  if (ready < 0 && !interrupted(last_socket_error())) {
+    pause_for(milliseconds);
+  }
+  return ready > 0;
+}
+
 }  // namespace
 
 void ensure_initialized() {
@@ -93,12 +169,13 @@ void ensure_initialized() {
 
 Socket::~Socket() { close(); }
 
-Socket::Socket(Socket&& other) noexcept : handle_(other.handle_) { other.handle_ = -1; }
+Socket::Socket(Socket&& other) noexcept : handle_(other.handle_), stop_(other.stop_) { other.handle_ = -1; }
 
 Socket& Socket::operator=(Socket&& other) noexcept {
   if (this != &other) {
     close();
     handle_ = other.handle_;
+    stop_ = other.stop_;
     other.handle_ = -1;
   }
   return *this;
@@ -113,15 +190,59 @@ void Socket::close() noexcept {
   }
 }
 
-void Socket::shutdown_both() noexcept {
+void Socket::observe_stop(const std::atomic<bool>& stop) {
+  stop_ = &stop;
+  if (valid()) {
+    set_blocking(static_cast<NativeSocket>(handle_), false);
+  }
+}
+
+bool Socket::await_data() {
+  while (valid()) {
+    const bool stopping = stop_requested();
+    if (wait_ready(static_cast<NativeSocket>(handle_), false, stopping ? 0 : kStopCheckMilliseconds)) {
+      return true;
+    }
+    if (stopping) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void Socket::finish_sending() noexcept {
   if (!valid()) {
     return;
   }
 #if defined(_WIN32)
-  ::shutdown(static_cast<NativeSocket>(handle_), SD_BOTH);
+  ::shutdown(static_cast<NativeSocket>(handle_), SD_SEND);
 #else
-  ::shutdown(static_cast<NativeSocket>(handle_), SHUT_RDWR);
+  ::shutdown(static_cast<NativeSocket>(handle_), SHUT_WR);
 #endif
+}
+
+bool Socket::drained() noexcept {
+  if (!valid()) {
+    return true;
+  }
+  set_blocking(static_cast<NativeSocket>(handle_), false);
+  std::array<char, 16384> dropped;
+  for (int round = 0; round < 64; ++round) {
+#if defined(_WIN32)
+    const int received =
+        ::recv(static_cast<NativeSocket>(handle_), dropped.data(), static_cast<int>(dropped.size()), 0);
+#else
+    const std::ptrdiff_t received = ::recv(static_cast<NativeSocket>(handle_), dropped.data(), dropped.size(), 0);
+#endif
+    if (received == 0) {
+      return true;
+    }
+    if (received < 0) {
+      const int error = last_socket_error();
+      return !would_block(error) && !interrupted(error);
+    }
+  }
+  return false;
 }
 
 void Socket::send_all(std::span<const std::byte> data) {
@@ -129,20 +250,28 @@ void Socket::send_all(std::span<const std::byte> data) {
     throw EpochError(ErrorCode::SocketClosed, "send on a closed socket");
   }
   std::size_t offset = 0;
+  int stalled = 0;
   while (offset < data.size()) {
     const std::size_t remaining = data.size() - offset;
 #if defined(_WIN32)
     const int chunk = static_cast<int>(std::min<std::size_t>(remaining, 1u << 20));
     const int written = ::send(static_cast<NativeSocket>(handle_),
-                               reinterpret_cast<const char*>(data.data() + offset), chunk, 0);
+                               reinterpret_cast<const char*>(data.data() + offset), chunk, kSendFlags);
 #else
     const std::size_t chunk = remaining;
     const std::ptrdiff_t written =
-        ::send(static_cast<NativeSocket>(handle_), data.data() + offset, chunk, 0);
+        ::send(static_cast<NativeSocket>(handle_), data.data() + offset, chunk, kSendFlags);
 #endif
     if (written < 0) {
       const int error = last_socket_error();
       if (interrupted(error)) {
+        continue;
+      }
+      if (would_block(error)) {
+        if (stop_requested() && ++stalled > kStalledSendWaits) {
+          throw EpochError(ErrorCode::WriteFailed, "the peer does not read its answer");
+        }
+        (void)wait_ready(static_cast<NativeSocket>(handle_), true, kStopCheckMilliseconds);
         continue;
       }
       throw_socket_error(ErrorCode::WriteFailed, "send", error);
@@ -151,6 +280,7 @@ void Socket::send_all(std::span<const std::byte> data) {
       throw EpochError(ErrorCode::WriteFailed, "send made no progress");
     }
     offset += static_cast<std::size_t>(written);
+    stalled = 0;
   }
 }
 
@@ -172,6 +302,13 @@ bool Socket::recv_exact(std::span<std::byte> data) {
     if (received < 0) {
       const int error = last_socket_error();
       if (interrupted(error)) {
+        continue;
+      }
+      if (would_block(error)) {
+        if (stop_requested()) {
+          throw EpochError(ErrorCode::ServerStopping, "the runtime is shutting down");
+        }
+        (void)wait_ready(static_cast<NativeSocket>(handle_), false, kStopCheckMilliseconds);
         continue;
       }
       throw_socket_error(ErrorCode::ReadFailed, "receive", error);
@@ -218,6 +355,7 @@ void Listener::bind_and_listen(const std::string& address, std::uint16_t port, i
     if (created == kInvalidSocket) {
       continue;
     }
+    keep_from_children(created);
 #if defined(_WIN32)
     // The authority holds an exclusive writer lock on the store, but two
     // runtimes must still never share a listening port.
@@ -228,7 +366,7 @@ void Listener::bind_and_listen(const std::string& address, std::uint16_t port, i
     int reuse = 1;
     ::setsockopt(created, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 #endif
-    if (::bind(created, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen)) == 0 &&
+    if (::bind(created, candidate->ai_addr, static_cast<socklen_t>(candidate->ai_addrlen)) == 0 &&
         ::listen(created, backlog) == 0) {
       bound = created;
       break;
@@ -240,6 +378,9 @@ void Listener::bind_and_listen(const std::string& address, std::uint16_t port, i
     throw EpochError(ErrorCode::ListenFailed, "could not bind " + address + ":" + service);
   }
   handle_ = static_cast<std::intptr_t>(bound);
+  // A connection can vanish between the wait and the accept; the accept must not
+  // block on the next one then.
+  set_blocking(bound, false);
 
   sockaddr_storage local{};
 #if defined(_WIN32)
@@ -262,36 +403,28 @@ Socket Listener::accept_one(std::uint32_t wait_milliseconds) {
   }
 
   const auto descriptor = static_cast<NativeSocket>(handle_);
-#if defined(_WIN32)
-  WSAPOLLFD poll_descriptor{};
-  poll_descriptor.fd = descriptor;
-  poll_descriptor.events = POLLRDNORM;
-  const int ready = ::WSAPoll(&poll_descriptor, 1, static_cast<INT>(wait_milliseconds));
-#else
-  pollfd poll_descriptor{};
-  poll_descriptor.fd = descriptor;
-  poll_descriptor.events = POLLIN;
-  const int ready = ::poll(&poll_descriptor, 1, static_cast<int>(wait_milliseconds));
-#endif
-  if (ready <= 0 || !valid()) {
-    return Socket{};  // budget expired, stop requested, or the listener was closed
+  if (!wait_ready(descriptor, false, wait_milliseconds)) {
+    return Socket{};  // the budget expired
   }
 
   const NativeSocket accepted = ::accept(descriptor, nullptr, nullptr);
   if (accepted == kInvalidSocket) {
+    const int error = last_socket_error();
+#if defined(_WIN32)
+    const bool vanished = would_block(error) || interrupted(error) || error == WSAECONNRESET;
+#else
+    const bool vanished = would_block(error) || interrupted(error) || error == ECONNABORTED;
+#endif
+    if (!vanished) {
+      // Out of descriptors or memory: the connection stays pending and the
+      // listener ready, so without a pause the caller would spin.
+      pause_for(wait_milliseconds);
+    }
     return Socket{};
   }
+  keep_from_children(accepted);
+  set_blocking(accepted, true);  // Windows hands the mode of the listener on
   return Socket(static_cast<std::intptr_t>(accepted));
-}
-
-void Listener::shutdown() noexcept {
-  if (valid()) {
-#if defined(_WIN32)
-    ::shutdown(static_cast<NativeSocket>(handle_), SD_BOTH);
-#else
-    ::shutdown(static_cast<NativeSocket>(handle_), SHUT_RDWR);
-#endif
-  }
 }
 
 void Listener::close() noexcept {
@@ -301,21 +434,31 @@ void Listener::close() noexcept {
   }
 }
 
-void shutdown_handle(std::intptr_t handle) noexcept {
-  if (handle < 0) {
-    return;
-  }
+namespace {
+
+[[nodiscard]] bool connect_native(NativeSocket socket, const sockaddr* address, std::size_t length) {
 #if defined(_WIN32)
-  ::shutdown(static_cast<NativeSocket>(handle), SD_BOTH);
-  // On Windows a shutdown does not release a receive that another thread is
-  // already blocked in; cancelling the pending operation does.
-  ::CancelIoEx(reinterpret_cast<HANDLE>(static_cast<NativeSocket>(handle)), nullptr);
+  return ::connect(socket, address, static_cast<int>(length)) == 0;
 #else
-  ::shutdown(static_cast<NativeSocket>(handle), SHUT_RDWR);
+  if (::connect(socket, address, static_cast<socklen_t>(length)) == 0) {
+    return true;
+  }
+  if (errno != EINTR) {
+    return false;
+  }
+  // An interrupted connect goes on in the background and must not be repeated.
+  while (!wait_ready(socket, true, kStopCheckMilliseconds)) {
+  }
+  int error = 0;
+  socklen_t size = sizeof(error);
+  return ::getsockopt(socket, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0;
 #endif
 }
 
-Socket connect_to(const std::string& host, std::uint16_t port) {  ensure_initialized();
+}  // namespace
+
+Socket connect_to(const std::string& host, std::uint16_t port) {
+  ensure_initialized();
 
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
@@ -338,7 +481,8 @@ Socket connect_to(const std::string& host, std::uint16_t port) {  ensure_initial
     if (created == kInvalidSocket) {
       continue;
     }
-    if (::connect(created, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen)) == 0) {
+    keep_from_children(created);
+    if (connect_native(created, candidate->ai_addr, static_cast<std::size_t>(candidate->ai_addrlen))) {
       return Socket(static_cast<std::intptr_t>(created));
     }
     close_native(static_cast<std::intptr_t>(created));

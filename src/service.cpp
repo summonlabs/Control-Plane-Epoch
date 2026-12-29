@@ -39,15 +39,30 @@ Status ControlPlaneEpochAuthority::initialize(InitializeDomainRequest request) {
   return core_->initialize(std::move(request));
 }
 
-AuthorityStatus ControlPlaneEpochAuthority::status() const { return core_->status(); }
+AuthorityStatus ControlPlaneEpochAuthority::status() const {
+  if (core_ == nullptr) {
+    throw EpochError(ErrorCode::StoreNotFound, "the authority is closed");
+  }
+  return core_->status();
+}
 
-AuthorityAccounting ControlPlaneEpochAuthority::accounting() const { return core_->accounting(); }
+AuthorityAccounting ControlPlaneEpochAuthority::accounting() const {
+  if (core_ == nullptr) {
+    throw EpochError(ErrorCode::StoreNotFound, "the authority is closed");
+  }
+  return core_->accounting();
+}
 
-Epoch ControlPlaneEpochAuthority::current_epoch() const { return core_->current_epoch(); }
+Epoch ControlPlaneEpochAuthority::current_epoch() const {
+  if (core_ == nullptr) {
+    throw EpochError(ErrorCode::StoreNotFound, "the authority is closed");
+  }
+  return core_->current_epoch();
+}
 
 std::optional<DurableCommitReport> ControlPlaneEpochAuthority::last_commit() const {
   if (core_ == nullptr) {
-    return std::nullopt;
+    throw EpochError(ErrorCode::StoreNotFound, "the authority is closed");
   }
   return core_->last_commit();
 }
@@ -105,26 +120,44 @@ Result<RecoveryQualification> ControlPlaneEpochAuthority::qualify_recovered_stat
 }
 
 Result<EpochHistoryPage> ControlPlaneEpochAuthority::history(const HistoryQuery& query) const {
+  if (core_ == nullptr) {
+    throw EpochError(ErrorCode::StoreNotFound, "the authority is closed");
+  }
   return core_->history(query);
 }
 
 Result<RevocationPage> ControlPlaneEpochAuthority::revocations(const RevocationQuery& query) const {
+  if (core_ == nullptr) {
+    throw EpochError(ErrorCode::StoreNotFound, "the authority is closed");
+  }
   return core_->revocations(query);
 }
 
 Result<ControllerPage> ControlPlaneEpochAuthority::controllers(const ControllerQuery& query) const {
+  if (core_ == nullptr) {
+    throw EpochError(ErrorCode::StoreNotFound, "the authority is closed");
+  }
   return core_->controllers(query);
 }
 
 Result<GrantPage> ControlPlaneEpochAuthority::grants(const GrantQuery& query) const {
+  if (core_ == nullptr) {
+    throw EpochError(ErrorCode::StoreNotFound, "the authority is closed");
+  }
   return core_->grants(query);
 }
 
 Result<ControllerRecord> ControlPlaneEpochAuthority::controller_record(const ControllerId& controller) const {
+  if (core_ == nullptr) {
+    throw EpochError(ErrorCode::StoreNotFound, "the authority is closed");
+  }
   return core_->controller_record(controller);
 }
 
 Result<AuthorityGrantRecord> ControlPlaneEpochAuthority::grant_record(GrantId grant_id) const {
+  if (core_ == nullptr) {
+    throw EpochError(ErrorCode::StoreNotFound, "the authority is closed");
+  }
   return core_->grant_record(grant_id);
 }
 

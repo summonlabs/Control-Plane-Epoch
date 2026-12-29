@@ -51,6 +51,14 @@ constexpr char kTokenSeparator = ':';
 constexpr std::string_view kTokenPrefix = "cpe1";
 constexpr std::string_view kEmptyScopeText = "-";
 
+/// Length of the longest canonical token text: nine fields and eight separators,
+/// with every identifier, counter, digest, and scope set at its bound.
+constexpr std::size_t kMaxCounterDigits = 20;
+constexpr std::size_t kMaxTokenTextLength =
+    kTokenPrefix.size() + std::string_view("observation").size() + 2 * max_identifier_length +
+    2 * kMaxCounterDigits + 2 * (2 * Sha256Digest::byte_size) +
+    max_scopes_per_authority * (max_identifier_length + 1) - 1 + 8;
+
 /// Domain separation tags for the two derivations that involve authority.
 constexpr std::string_view kFencingTag = "control-plane-epoch.fencing.v1";
 constexpr std::string_view kTokenTag = "control-plane-epoch.token.v1";
@@ -267,6 +275,12 @@ namespace detail {
 
 template <AuthorityClass Class>
 Result<AuthorityToken<Class>> AuthorityToken<Class>::parse(std::string_view text) {
+  // Checked before the text is split: a rejection quotes the class field, and a
+  // text as long as a frame would make the answer that carries it too long.
+  if (text.size() > kMaxTokenTextLength) {
+    return Explanation(ErrorCode::TokenMalformed, "authority token text is " + std::to_string(text.size()) +
+                                                      " bytes, maximum is " + std::to_string(kMaxTokenTextLength));
+  }
   Result<std::vector<std::string_view>> fields = split(text, kTokenSeparator);
   const std::vector<std::string_view>& parts = fields.value();
   if (parts.size() != 9) {

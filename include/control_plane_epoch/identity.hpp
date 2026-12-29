@@ -206,7 +206,8 @@ class ExternalRef {
   [[nodiscard]] const std::string& kind() const noexcept { return kind_; }
   [[nodiscard]] const std::string& value() const noexcept { return value_; }
 
-  /// "kind:value"; ':' cannot appear in either part.
+  /// "kind:value"; ':' cannot appear in the kind, so the first one separates
+  /// the two parts whatever the opaque value contains.
   [[nodiscard]] std::string to_string() const { return kind_ + ":" + value_; }
 
   friend bool operator==(const ExternalRef& lhs, const ExternalRef& rhs) noexcept {

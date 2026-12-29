@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <tuple>
 
 namespace dccp::epoch::detail {
 namespace {
@@ -43,6 +44,75 @@ constexpr std::size_t kMaxTextBytes = 4096;
 
 [[nodiscard]] bool reserved_scope_present(const std::vector<std::string>& scopes, std::string_view name) {
   return std::find(scopes.begin(), scopes.end(), name) != scopes.end();
+}
+
+/// True when every key is strictly above its predecessor, which is the canonical
+/// order of every collection and excludes duplicates.
+template <class Records, class Key>
+[[nodiscard]] bool strictly_ascending(const Records& records, Key key) {
+  for (std::size_t index = 1; index < records.size(); ++index) {
+    if (!(key(records[index - 1]) < key(records[index]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void verify_canonical_order(const AuthorityImage& image) {
+  if (!strictly_ascending(image.declared_scopes, [](const std::string& scope) { return std::string_view(scope); })) {
+    throw EpochError(ErrorCode::OrderingViolation, "declared scopes are not in canonical ascending order");
+  }
+  if (!strictly_ascending(image.controllers,
+                          [](const ControllerData& controller) { return std::string_view(controller.controller); })) {
+    throw EpochError(ErrorCode::OrderingViolation, "controllers are not in canonical ascending order");
+  }
+  if (!strictly_ascending(image.grants, [](const GrantData& grant) { return grant.id; })) {
+    throw EpochError(ErrorCode::OrderingViolation, "grants are not in canonical ascending order");
+  }
+  if (!strictly_ascending(image.idempotency, [](const IdempotencyData& entry) {
+        return std::tuple<std::string_view, Sha256Digest, std::uint64_t>(entry.controller, entry.incarnation_id,
+                                                                         entry.sequence);
+      })) {
+    throw EpochError(ErrorCode::OrderingViolation, "idempotency records are not in canonical ascending order");
+  }
+}
+
+/// The record of a controller, found by the canonical order of the collection.
+[[nodiscard]] const ControllerData* registered_controller(const AuthorityImage& image, const std::string& name) {
+  const auto position = std::lower_bound(
+      image.controllers.begin(), image.controllers.end(), name,
+      [](const ControllerData& candidate, const std::string& key) { return candidate.controller < key; });
+  return position == image.controllers.end() || position->controller != name ? nullptr : &*position;
+}
+
+[[nodiscard]] Sha256Digest incarnation_digest(const AuthorityImage& image, const std::string& controller,
+                                              std::uint64_t number) {
+  return ControllerIncarnationId::derive(FacilityAuthorityDomainId::from_trusted(image.domain),
+                                         ControllerId::from_trusted(controller),
+                                         IncarnationNumber::from_trusted(number))
+      .digest();
+}
+
+/// Verifies the provenance of one stored record: its own digest, an epoch the
+/// domain has reached, and a position the mutation ledger has already given out.
+void verify_provenance(const AuthorityImage& image, const ProvenanceData& provenance, std::string_view what) {
+  verify_record_digest(provenance, what);
+  if (provenance.recorded_epoch > image.epoch) {
+    throw EpochError(ErrorCode::OrderingViolation, std::string(what) + " provenance was recorded in a future epoch");
+  }
+  if (provenance.recorded_sequence >= image.next_mutation_sequence) {
+    throw EpochError(ErrorCode::OrderingViolation,
+                     std::string(what) + " provenance is not below the next mutation sequence");
+  }
+}
+
+/// Grant identifiers are never reused, so every identifier a ledger names must
+/// lie below the next one the domain will issue.
+void verify_issued_grant(const AuthorityImage& image, std::uint64_t grant_id, std::string_view what) {
+  if (grant_id >= image.next_grant_id) {
+    throw EpochError(ErrorCode::OrderingViolation, std::string(what) + " names grant " + std::to_string(grant_id) +
+                                                       ", which is not below the next grant identifier");
+  }
 }
 
 void verify_ledger_chain(std::string_view what, std::size_t retained_count, std::uint64_t total_count,
@@ -269,6 +339,11 @@ void verify_image(const AuthorityImage& image, const ImageLimits& limits) {
   if (image.grants.size() > limits.max_grants) {
     throw EpochError(ErrorCode::IntegrityLimitExceeded, "grant count exceeds its bound");
   }
+  if (image.declared_scopes.size() > max_declared_scopes || image.revocations.size() > limits.max_revocations ||
+      image.transitions.size() > limits.max_transitions || image.idempotency.size() > limits.max_idempotency) {
+    throw EpochError(ErrorCode::IntegrityLimitExceeded, "a retained collection exceeds its bound");
+  }
+  verify_canonical_order(image);
 
   if (!reserved_scope_present(image.declared_scopes, authority_grant_scope().view()) ||
       !reserved_scope_present(image.declared_scopes, authority_revoke_scope().view()) ||
@@ -287,10 +362,13 @@ void verify_image(const AuthorityImage& image, const ImageLimits& limits) {
         controller.latest_registered_epoch < controller.first_registered_epoch) {
       throw EpochError(ErrorCode::OrderingViolation, "controller epochs are not monotonic");
     }
-    const ControllerIncarnationId derived = ControllerIncarnationId::derive(
-        FacilityAuthorityDomainId::from_trusted(image.domain), ControllerId::from_trusted(controller.controller),
-        IncarnationNumber::from_trusted(controller.incarnation_number));
-    if (derived.digest() != controller.incarnation_id) {
+    if (controller.latest_registered_epoch > image.epoch) {
+      throw EpochError(ErrorCode::OrderingViolation,
+                       "controller " + controller.controller + " was registered in a future epoch");
+    }
+    verify_provenance(image, controller.latest_registration_provenance, "controller registration");
+    if (incarnation_digest(image, controller.controller, controller.incarnation_number) !=
+        controller.incarnation_id) {
       throw EpochError(ErrorCode::DigestMismatch, "controller " + controller.controller +
                                                      " incarnation identity does not match its incarnation number");
     }
@@ -300,12 +378,37 @@ void verify_image(const AuthorityImage& image, const ImageLimits& limits) {
                                                       " lists its current incarnation as superseded");
       }
     }
+    // The superseded identities are those of the preceding incarnations, newest
+    // first. Any other digest there would be attributed to this controller.
+    if (controller.superseded_incarnations.size() >= controller.incarnation_number) {
+      throw EpochError(ErrorCode::CountMismatch,
+                       "controller " + controller.controller + " lists more superseded incarnations than it had");
+    }
+    for (std::size_t index = 0; index < controller.superseded_incarnations.size(); ++index) {
+      if (controller.superseded_incarnations[index] !=
+          incarnation_digest(image, controller.controller, controller.incarnation_number - 1 - index)) {
+        throw EpochError(ErrorCode::DigestMismatch, "controller " + controller.controller +
+                                                       " lists a superseded incarnation it never had");
+      }
+    }
+    // A record holds the newest incarnation, which nothing has superseded, and a
+    // revoked one is always covered by the controller's own fence.
+    if (controller.incarnation_state == IncarnationState::Superseded ||
+        (controller.incarnation_state == IncarnationState::Revoked &&
+         (!controller.revocation_through_incarnation.has_value() ||
+          *controller.revocation_through_incarnation < controller.incarnation_number))) {
+      throw EpochError(ErrorCode::CountMismatch, "controller " + controller.controller +
+                                                     " is in an incarnation state its record contradicts");
+    }
     if (controller.controller == image.authority_root) {
       root = &controller;
     }
   }
   if (root == nullptr) {
     throw EpochError(ErrorCode::CountMismatch, "the authority root is not a registered controller");
+  }
+  if (!image.transitions.empty() && image.transitions.front().sequence == 1 && !image.transitions.front().origin) {
+    throw EpochError(ErrorCode::OrderingViolation, "the first transition is not the origin transition");
   }
   const auto origin = std::find_if(image.transitions.begin(), image.transitions.end(),
                                    [](const TransitionData& transition) { return transition.origin; });
@@ -330,11 +433,16 @@ void verify_image(const AuthorityImage& image, const ImageLimits& limits) {
       throw EpochError(ErrorCode::OrderingViolation, "grant " + std::to_string(grant.id) +
                                                          " is not below the next grant identifier");
     }
-    const auto controller = std::find_if(image.controllers.begin(), image.controllers.end(),
-                                         [&grant](const ControllerData& candidate) {
-                                           return candidate.controller == grant.controller;
-                                         });
-    if (controller == image.controllers.end()) {
+    verify_provenance(image, grant.provenance, "grant");
+    if (grant.sequence >= image.next_mutation_sequence) {
+      throw EpochError(ErrorCode::OrderingViolation, "grant " + std::to_string(grant.id) +
+                                                         " is not below the next mutation sequence");
+    }
+    if (grant.scopes.empty()) {
+      throw EpochError(ErrorCode::CountMismatch, "grant " + std::to_string(grant.id) + " covers no scope");
+    }
+    const ControllerData* controller = registered_controller(image, grant.controller);
+    if (controller == nullptr) {
       throw EpochError(ErrorCode::CountMismatch, "grant " + std::to_string(grant.id) +
                                                      " names an unregistered controller");
     }
@@ -345,6 +453,17 @@ void verify_image(const AuthorityImage& image, const ImageLimits& limits) {
     if (grant.state == GrantState::Live && grant.incarnation_number < controller->incarnation_number) {
       throw EpochError(ErrorCode::CountMismatch,
                        "grant " + std::to_string(grant.id) + " is live but its incarnation is superseded");
+    }
+    if (grant.incarnation_id != (grant.incarnation_number == controller->incarnation_number
+                                     ? controller->incarnation_id
+                                     : incarnation_digest(image, grant.controller, grant.incarnation_number))) {
+      throw EpochError(ErrorCode::DigestMismatch, "grant " + std::to_string(grant.id) +
+                                                     " incarnation identity does not match its incarnation number");
+    }
+    if (grant.state == GrantState::Live && controller->revocation_through_incarnation.has_value() &&
+        grant.incarnation_number <= *controller->revocation_through_incarnation) {
+      throw EpochError(ErrorCode::CountMismatch,
+                       "grant " + std::to_string(grant.id) + " is live but its controller is revoked through it");
     }
     for (const std::string& scope : grant.scopes) {
       if (!reserved_scope_present(image.declared_scopes, scope)) {
@@ -366,6 +485,16 @@ void verify_image(const AuthorityImage& image, const ImageLimits& limits) {
     if (revocation.epoch > image.epoch) {
       throw EpochError(ErrorCode::OrderingViolation, "revocation " + std::to_string(revocation.sequence) +
                                                          " was recorded in a future epoch");
+    }
+    verify_provenance(image, revocation.provenance, "revocation");
+    if (registered_controller(image, revocation.controller) == nullptr ||
+        registered_controller(image, revocation.issued_by) == nullptr) {
+      throw EpochError(ErrorCode::CountMismatch, "revocation " + std::to_string(revocation.sequence) +
+                                                     " names an unregistered controller");
+    }
+    verify_issued_grant(image, revocation.issued_by_grant, "revocation issuer");
+    if (revocation.grant.has_value()) {
+      verify_issued_grant(image, *revocation.grant, "revocation");
     }
   }
   verify_ledger_chain("revocation ledger", image.revocations.size(), image.revocation_count,
@@ -391,11 +520,11 @@ void verify_image(const AuthorityImage& image, const ImageLimits& limits) {
       throw EpochError(ErrorCode::CountMismatch, "grant " + std::to_string(grant.id) +
                                                      " names a revocation that was never issued");
     }
-    const auto match = std::find_if(image.revocations.begin(), image.revocations.end(),
-                                    [sequence](const RevocationData& candidate) {
-                                      return candidate.sequence == sequence;
-                                    });
-    if (match == image.revocations.end()) {
+    // The retained sequences are contiguous, which the ledger check above proved.
+    const auto match = std::lower_bound(
+        image.revocations.begin(), image.revocations.end(), sequence,
+        [](const RevocationData& candidate, std::uint64_t key) { return candidate.sequence < key; });
+    if (match == image.revocations.end() || match->sequence != sequence) {
       continue;  // trimmed: the sequence is still within the issued range
     }
     // A grant is fenced either by a revocation of that grant or by a revocation
@@ -437,6 +566,16 @@ void verify_image(const AuthorityImage& image, const ImageLimits& limits) {
       throw EpochError(ErrorCode::OrderingViolation, "transition " + std::to_string(transition.sequence) +
                                                          " names an epoch beyond the current one");
     }
+    if (index > 0 && transition.base_epoch != image.transitions[index - 1].new_epoch) {
+      throw EpochError(ErrorCode::OrderingViolation, "transition " + std::to_string(transition.sequence) +
+                                                         " does not start from the epoch its predecessor created");
+    }
+    verify_provenance(image, transition.provenance, "transition");
+    if (registered_controller(image, transition.committed_by) == nullptr) {
+      throw EpochError(ErrorCode::CountMismatch, "transition " + std::to_string(transition.sequence) +
+                                                     " names an unregistered controller");
+    }
+    verify_issued_grant(image, transition.committed_by_grant, "transition");
   }
   verify_ledger_chain("transition ledger", image.transitions.size(), image.transition_count,
                       image.transition_trimmed, image.transition_anchor, transition_digests, transition_previous);
@@ -460,6 +599,12 @@ void verify_image(const AuthorityImage& image, const ImageLimits& limits) {
   // Idempotency ledger.
   if (image.idempotency_count < image.idempotency.size()) {
     throw EpochError(ErrorCode::CountMismatch, "retained idempotency records exceed the recorded total");
+  }
+  if (image.idempotency_count - image.idempotency.size() != image.idempotency_evicted) {
+    throw EpochError(ErrorCode::CountMismatch,
+                     "evicted " + std::to_string(image.idempotency_evicted) + " plus retained " +
+                         std::to_string(image.idempotency.size()) + " idempotency records do not equal the total " +
+                         std::to_string(image.idempotency_count));
   }
   for (const IdempotencyData& entry : image.idempotency) {
     if (entry.incarnation_id.is_zero() || entry.command_digest.is_zero() || entry.sequence == 0) {
@@ -577,7 +722,10 @@ FloorData decode_floor(std::span<const std::byte> payload) {
                      "floor schema version " + std::to_string(schema) + " is not supported");
   }
   floor.domain = read_identifier_text(reader, "floor domain");
-  floor.domain_instance = read_required_u64(reader, "floor domain instance");
+  // Zero says that no instance number was readable when the store was
+  // reinitialized under an operator assertion. Refusing it here made such a store
+  // permanently unusable as soon as the repairing process had ended.
+  floor.domain_instance = reader.u64();
   floor.epoch = read_required_u64(reader, "floor epoch");
   floor.generation = read_required_u64(reader, "floor generation");
   floor.snapshot_digest = reader.digest();

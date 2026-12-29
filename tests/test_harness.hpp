@@ -42,6 +42,9 @@ struct Registrar {
 /// number of failures, and treats "zero cases ran" as a failure.
 int run_all(const std::string& filter, const std::string& skip = std::string());
 
+/// Runs the one case of that exact name, whatever its suite.
+int run_case(const std::string& name);
+
 /// Unique-per-process temporary directory under the operating system's temp
 /// area. Identity uses operating-system entropy so concurrent test processes
 /// never collide.
@@ -63,9 +66,14 @@ class TempDirectory {
 /// Real operating-system child process with a captured stdout pipe and a writable
 /// stdin pipe. The destructor always terminates and reaps the child, so a failing
 /// assertion can never leave an orphan behind.
+///
+/// Arguments are UTF-8 and reach the child exactly as they are written here. With
+/// `output_readable` false nobody can receive what the child prints, so each of
+/// its writes to standard output fails.
 class ChildProcess {
  public:
-  ChildProcess(const std::filesystem::path& executable, const std::vector<std::string>& arguments);
+  ChildProcess(const std::filesystem::path& executable, const std::vector<std::string>& arguments,
+               bool output_readable = true);
   ~ChildProcess();
 
   ChildProcess(const ChildProcess&) = delete;
@@ -89,6 +97,10 @@ class ChildProcess {
   /// observes as end of input.
   void close_stdin() noexcept;
 
+  /// Closes this end of the child's standard output: from here on the child cannot
+  /// write there.
+  void close_stdout() noexcept;
+
   /// Terminates the child with an unconditional operating-system termination
   /// path: no cooperative signal, exactly like a crash.
   void terminate();
@@ -103,7 +115,7 @@ class ChildProcess {
   void close_handles() noexcept;
   [[nodiscard]] bool fill_buffer();
 
-  void* process_ = nullptr;
+  [[maybe_unused]] void* process_ = nullptr;  // Windows only
   void* stdout_read_ = nullptr;
   void* stdin_write_ = nullptr;
   std::uint32_t process_id_ = 0;

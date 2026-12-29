@@ -58,6 +58,41 @@ void hash_optional_external(Sha256& hasher, const std::optional<ExternalRef>& va
   return parsed.move_value();
 }
 
+/// Reads free text of a durable record under its own bound. Version 1.0.0 took the
+/// C1 control characters that validate_text() refuses, so a record that carries
+/// one stays readable; everything else is held to the same rules.
+[[nodiscard]] std::string read_stored_text(CanonicalReader& reader, std::size_t max_length, std::string_view what) {
+  std::string text = reader.text();
+  if (text.size() > max_length) {
+    throw EpochError(ErrorCode::TextTooLong, std::string(what) + " is " + std::to_string(text.size()) +
+                                                 " bytes, maximum is " + std::to_string(max_length));
+  }
+  if (!is_valid_utf8(text)) {
+    throw EpochError(ErrorCode::TextInvalidUtf8, std::string(what) + " is not valid UTF-8");
+  }
+  for (const char character : text) {
+    const auto value = static_cast<unsigned char>(character);
+    if (value < 0x20u || value == 0x7Fu) {
+      throw EpochError(ErrorCode::TextControlCharacter, std::string(what) + " contains a control character");
+    }
+  }
+  return text;
+}
+
+[[nodiscard]] ExternalRef read_external_reference(CanonicalReader& reader) {
+  const std::string kind = reader.text();
+  Result<std::string> validated_kind =
+      validate_identifier(kind, max_external_reference_kind_length, "external reference kind");
+  if (!validated_kind.has_value()) {
+    throw EpochError(validated_kind.rejection());
+  }
+  std::string value = read_stored_text(reader, max_external_reference_length, "external reference value");
+  if (value.empty()) {
+    throw EpochError(ErrorCode::ExternalReferenceInvalid, "external reference value is empty");
+  }
+  return ExternalRef::from_trusted(validated_kind.move_value(), std::move(value));
+}
+
 [[nodiscard]] std::uint64_t read_u64_at_least_one(CanonicalReader& reader, std::string_view what) {
   const std::uint64_t value = reader.u64();
   if (value == 0) {
@@ -277,18 +312,9 @@ ProvenanceData decode_provenance(CanonicalReader& reader) {
   data.kind = read_provenance_kind(reader);
   data.source = read_provenance_source(reader).str();
   if (reader.boolean()) {
-    const std::string kind = reader.text();
-    const std::string value = reader.text();
-    Result<ExternalRef> external = ExternalRef::parse(kind, value);
-    if (!external.has_value()) {
-      throw EpochError(external.rejection());
-    }
-    data.external = external.move_value();
+    data.external = read_external_reference(reader);
   }
-  data.note = reader.text();
-  if (!is_valid_utf8(data.note)) {
-    throw EpochError(ErrorCode::TextInvalidUtf8, "provenance note is not valid UTF-8");
-  }
+  data.note = read_stored_text(reader, max_note_length, "provenance note");
   data.recorded_epoch = read_u64_at_least_one(reader, "provenance recorded epoch");
   data.recorded_sequence = read_u64_at_least_one(reader, "provenance recorded sequence");
   data.record_digest = reader.digest();
@@ -450,6 +476,8 @@ RevocationData decode_revocation(CanonicalReader& reader) {
     }
   } else if (data.grant.has_value()) {
     throw EpochError(ErrorCode::CountMismatch, "a controller revocation must not name a grant");
+  } else if (!data.through_incarnation.has_value()) {
+    throw EpochError(ErrorCode::CountMismatch, "a controller revocation names the highest incarnation it fences");
   }
   data.reason = read_revocation_reason(reader);
   data.epoch = read_u64_at_least_one(reader, "revocation epoch");

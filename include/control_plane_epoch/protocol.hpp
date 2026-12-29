@@ -114,4 +114,10 @@ class Frame {
 /// Bytes in an encoded frame header.
 inline constexpr std::size_t frame_header_bytes = 56;
 
+/// Decodes and checks the header alone: magic, protocol version, flags, message
+/// type and declared length, in this order. A receiver calls it before it
+/// allocates or waits for a single payload byte.
+[[nodiscard]] Result<FrameHeader> decode_frame_header(std::span<const std::byte> bytes,
+                                                      std::size_t max_payload_bytes = max_frame_payload_bytes);
+
 }  // namespace dccp::epoch

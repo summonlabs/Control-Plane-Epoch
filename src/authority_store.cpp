@@ -12,6 +12,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdint>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 #include "durable.hpp"
@@ -67,7 +71,8 @@ struct LoadedGeneration {
   try {
     bytes = read_file_optional(path, max_bytes);
   } catch (const EpochError& error) {
-    loaded.present = path_exists(path);
+    // Whatever refused to be read is there: only a missing file is absent.
+    loaded.present = true;
     loaded.damage_code = error.code();
     loaded.damage_detail = error.explanation().detail();
     return loaded;
@@ -95,7 +100,8 @@ struct LoadedGeneration {
   try {
     bytes = read_file_optional(path, kMaxStoreFileBytes);
   } catch (const EpochError& error) {
-    loaded.present = path_exists(path);
+    // Whatever refused to be read is there: only a missing file is absent.
+    loaded.present = true;
     loaded.damage_code = error.code();
     loaded.damage_detail = error.explanation().detail();
     return loaded;
@@ -129,11 +135,38 @@ struct LoadedGeneration {
   return loaded;
 }
 
+struct StoreFiles {
+  LoadedFile floor;
+  LoadedGeneration current;
+  LoadedGeneration previous;
+};
+
+/// Reads the three durable files, the floor always before the generation it bounds.
+/// A reader has no lock: while a writer replaces a file, its name can be absent or
+/// closed to others for a moment. A reader that finds only a part of the store
+/// therefore looks again before it believes that something is missing.
+[[nodiscard]] StoreFiles load_store_files(const StorePaths& paths, const ImageLimits& limits, bool beside_a_writer) {
+  constexpr int kLooks = 20;
+  StoreFiles files;
+  for (int look = 1;; ++look) {
+    files.floor = load_envelope_file(paths.floor, kMaxFloorFileBytes);
+    files.current = load_generation(paths.snapshot, limits);
+    files.previous = load_generation(paths.previous, limits);
+    const bool nothing = !files.floor.present && !files.current.present && !files.previous.present;
+    const bool complete = files.floor.present && files.floor.damage_code != ErrorCode::PermissionDenied &&
+                          files.current.present && files.current.damage_code != ErrorCode::PermissionDenied;
+    if (!beside_a_writer || nothing || complete || look == kLooks) {
+      return files;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
 [[nodiscard]] std::string file_label(const StorePaths& paths, const std::filesystem::path& path) {
   std::error_code error;
   const std::filesystem::path relative = std::filesystem::relative(path, paths.directory, error);
   if (error || relative.empty()) {
-    return path.filename().string();
+    return path_text(path.filename());
   }
   return relative.generic_string();
 }
@@ -151,25 +184,41 @@ struct LoadedGeneration {
 /// Moves one damaged file into the quarantine directory under a content
 /// addressed name, then removes the original. The name depends only on the
 /// store-relative name and the file bytes, never on a clock.
+/// Copies one file into the quarantine. The original stays where it is until what
+/// replaces it is durable, so an interrupted repair never loses the only copy.
 [[nodiscard]] std::string quarantine_file(const StorePaths& paths, const std::filesystem::path& path) {
-  const std::vector<std::byte> bytes = read_file_bounded(path, kMaxStoreFileBytes);
-  const Sha256Digest digest = sha256(std::span<const std::byte>(bytes));
-  const std::string name = sanitize_file_name_component(file_label(paths, path)) + "." +
-                           digest.to_hex().substr(0, 16) + ".quarantined";
-  const std::filesystem::path target = paths.quarantine / name;
-
   ensure_directories(paths.quarantine);
-  const std::filesystem::path temporary = paths.quarantine / next_temp_name(name);
-  write_file_exclusive(temporary, std::span<const std::byte>(bytes));
+  const std::string label = sanitize_file_name_component(file_label(paths, path));
+  const std::filesystem::path temporary = paths.quarantine / next_temp_name(label + ".quarantined");
+  std::filesystem::path target;
   try {
+    const Sha256Digest digest = copy_file_flushed(path, temporary);
+    target = paths.quarantine / (label + "." + digest.to_hex().substr(0, 16) + ".quarantined");
     atomic_replace(temporary, target);
   } catch (const EpochError& error) {
     remove_file_if_exists(temporary);
-    throw EpochError(ErrorCode::QuarantineFailed,
-                     "could not move damaged state to " + target.string() + ": " + error.explanation().detail());
+    throw EpochError(ErrorCode::QuarantineFailed, "could not copy damaged state to " + path_text(paths.quarantine) +
+                                                      ": " + error.explanation().detail());
   }
-  remove_file_if_exists(path);
+  sync_directory(paths.quarantine);
   return file_label(paths, target);
+}
+
+/// Removes a file whose copy is in the quarantine.
+void discard_quarantined(const std::filesystem::path& path) {
+  remove_file_if_exists(path);
+  if (path_exists(path)) {
+    throw EpochError(ErrorCode::QuarantineFailed, "could not remove damaged state " + path_text(path));
+  }
+}
+
+/// A repair is refused as a whole before it changes anything when one of the files
+/// is held open, forbidden to read, or larger than any generation.
+void require_repairable(const LoadedGeneration& loaded) {
+  if (loaded.present && !loaded.valid &&
+      (loaded.damage_code == ErrorCode::PermissionDenied || loaded.damage_code == ErrorCode::SizeLimitExceeded)) {
+    throw EpochError(loaded.damage_code, loaded.damage_detail);
+  }
 }
 
 void publish_bytes(const std::filesystem::path& directory, const std::filesystem::path& target,
@@ -196,27 +245,37 @@ void publish_floor(const StorePaths& paths, const FloorData& floor) {
 /// Removes temporary files left behind by an interrupted commit. Only names this
 /// repository owns are considered, and only while the writer lock is held, so no
 /// other writer's in-flight temporary can be removed.
+/// Removes the interrupted files of one directory. Only names next_temp_name()
+/// makes for this store are touched; every other file is ignored.
+template <typename Owned>
+void retire_temporaries_in(const std::filesystem::path& directory, const Owned& owned) {
+  std::error_code error;
+  std::vector<std::filesystem::path> stale;
+  for (std::filesystem::directory_iterator entry(directory, error), end; !error && entry != end;
+       entry.increment(error)) {
+    std::error_code ignored;
+    const std::optional<std::filesystem::path> base = temp_name_base(entry->path().filename());
+    if (base.has_value() && owned(*base) && entry->is_regular_file(ignored)) {
+      stale.push_back(entry->path());
+    }
+  }
+  for (const std::filesystem::path& path : stale) {
+    remove_file_if_exists(path);
+  }
+}
+
 void retire_stale_temporaries(const StorePaths& paths) {
   const std::array<std::string_view, 3> bases{StoreLayout::snapshot_file, StoreLayout::previous_snapshot_file,
                                               StoreLayout::floor_file};
-  std::error_code error;
-  std::filesystem::directory_iterator iterator(paths.directory, error);
-  if (error) {
-    return;
-  }
-  for (const std::filesystem::directory_entry& entry : iterator) {
-    if (!entry.is_regular_file(error) || error) {
-      continue;
-    }
-    const std::string name = entry.path().filename().string();
-    for (const std::string_view base : bases) {
-      const std::string prefix = std::string(base) + ".tmp.";
-      if (name.rfind(prefix, 0) == 0) {
-        remove_file_if_exists(entry.path());
-        break;
-      }
-    }
-  }
+  retire_temporaries_in(paths.directory, [&bases](const std::filesystem::path& base) {
+    return std::any_of(bases.begin(), bases.end(),
+                       [&base](std::string_view name) { return base == std::filesystem::path(name); });
+  });
+  retire_temporaries_in(paths.quarantine, [&bases](const std::filesystem::path& base) {
+    return base.extension() == std::filesystem::path(".quarantined") &&
+           std::any_of(bases.begin(), bases.end(),
+                       [&base](std::string_view name) { return base.stem() == std::filesystem::path(name); });
+  });
 }
 
 }  // namespace
@@ -250,13 +309,13 @@ std::unique_ptr<AuthorityStore> AuthorityStore::open(const StoreOpenOptions& opt
   if (!path_exists(store->paths_.directory)) {
     if (options.mode == StoreOpenMode::ReadOnly) {
       throw EpochError(ErrorCode::StoreNotFound,
-                       "store directory " + store->paths_.directory.string() + " does not exist");
+                       "store directory " + path_text(store->paths_.directory) + " does not exist");
     }
     ensure_directories(store->paths_.directory);
   }
   if (!directory_exists(store->paths_.directory)) {
     throw EpochError(ErrorCode::PathInvalid,
-                     "store path " + store->paths_.directory.string() + " is not a directory");
+                     "store path " + path_text(store->paths_.directory) + " is not a directory");
   }
   if (options.mode == StoreOpenMode::ReadWrite) {
     store->lock_ = WriterLock::acquire(store->paths_.lock);
@@ -268,7 +327,8 @@ std::unique_ptr<AuthorityStore> AuthorityStore::open(const StoreOpenOptions& opt
 
   // Read every durable artifact before deciding anything.
   std::vector<std::string> damaged;
-  LoadedFile floor_file = load_envelope_file(store->paths_.floor, kMaxFloorFileBytes);
+  StoreFiles files = load_store_files(store->paths_, store->limits_, options.mode == StoreOpenMode::ReadOnly);
+  LoadedFile& floor_file = files.floor;
   std::optional<FloorData> floor;
   std::optional<Sha256Digest> floor_digest;
   if (floor_file.present) {
@@ -287,11 +347,11 @@ std::unique_ptr<AuthorityStore> AuthorityStore::open(const StoreOpenOptions& opt
     }
   }
 
-  LoadedGeneration current = load_generation(store->paths_.snapshot, store->limits_);
+  LoadedGeneration& current = files.current;
   if (current.present && !current.valid) {
     damaged.push_back(file_label(store->paths_, store->paths_.snapshot));
   }
-  LoadedGeneration previous = load_generation(store->paths_.previous, store->limits_);
+  LoadedGeneration& previous = files.previous;
   if (previous.present && !previous.valid) {
     damaged.push_back(file_label(store->paths_, store->paths_.previous));
   }
@@ -318,11 +378,19 @@ std::unique_ptr<AuthorityStore> AuthorityStore::open(const StoreOpenOptions& opt
     // durable instance starts strictly above every readable epoch.
     std::uint64_t observed_epoch = floor.has_value() ? floor->epoch : 0;
     std::uint64_t observed_instance = floor.has_value() ? floor->domain_instance : 0;
+    // The new floor lies above every readable generation. Whatever an
+    // interrupted repair leaves behind is below it and stays refused.
+    std::uint64_t floor_generation = floor.has_value() ? floor->generation : 0;
+    const auto observe_generation = [&floor_generation](std::uint64_t generation) {
+      floor_generation = std::max(floor_generation, generation + (generation == UINT64_MAX ? 0u : 1u));
+    };
     if (current.present && current.valid) {
+      observe_generation(current.image.durable_generation);
       observed_epoch = std::max(observed_epoch, current.image.epoch);
       observed_instance = std::max(observed_instance, current.image.domain_instance);
     }
     if (previous.present && previous.valid) {
+      observe_generation(previous.image.durable_generation);
       observed_epoch = std::max(observed_epoch, previous.image.epoch);
       observed_instance = std::max(observed_instance, previous.image.domain_instance);
     }
@@ -333,12 +401,18 @@ std::unique_ptr<AuthorityStore> AuthorityStore::open(const StoreOpenOptions& opt
                              " is below the recoverable epoch " + std::to_string(observed_epoch));
       }
       observed_epoch = *options.asserted_epoch_floor;
-    } else if (observed_epoch == 0) {
+    }
+    if (observed_epoch == 0) {
       throw EpochError(ErrorCode::AssertedEpochFloorRequired,
-                       "no durable epoch floor is readable in " + store->paths_.directory.string() +
+                       "no durable epoch floor is readable in " + path_text(store->paths_.directory) +
                            "; reinitializing requires an explicit operator assertion of the highest epoch issued");
     }
 
+    require_repairable(current);
+    require_repairable(previous);
+    if (floor_file.present && !floor_file.valid && floor_file.damage_code == ErrorCode::PermissionDenied) {
+      throw EpochError(floor_file.damage_code, floor_file.damage_detail);
+    }
     for (const std::filesystem::path& path :
          {store->paths_.snapshot, store->paths_.previous, store->paths_.floor}) {
       if (path_exists(path)) {
@@ -350,7 +424,7 @@ std::unique_ptr<AuthorityStore> AuthorityStore::open(const StoreOpenOptions& opt
     seed.domain = "reinitialized";
     seed.domain_instance = observed_instance;
     seed.epoch = observed_epoch;
-    seed.generation = floor.has_value() ? floor->generation : 0;
+    seed.generation = floor_generation;
     seed.snapshot_digest = Sha256Digest::zero();
 
     // The floor is published durably before the repair is reported as done. It is
@@ -362,7 +436,9 @@ std::unique_ptr<AuthorityStore> AuthorityStore::open(const StoreOpenOptions& opt
     }
     publish_floor(store->paths_, seed);
     sync_directory(store->paths_.directory);
-
+    discard_quarantined(store->paths_.snapshot);
+    discard_quarantined(store->paths_.previous);
+    sync_directory(store->paths_.directory);
     store->floor_ = seed;
     store->floor_asserted_ = true;
 
@@ -374,7 +450,7 @@ std::unique_ptr<AuthorityStore> AuthorityStore::open(const StoreOpenOptions& opt
              previous.valid) {
     if (!floor.has_value()) {
       throw EpochError(ErrorCode::FloorMissing,
-                       "store " + store->paths_.directory.string() +
+                       "store " + path_text(store->paths_.directory) +
                            " holds a durable generation but no readable epoch floor: rollback cannot be excluded");
     }
     if (!satisfies_floor(previous.image, *floor)) {
@@ -386,6 +462,7 @@ std::unique_ptr<AuthorityStore> AuthorityStore::open(const StoreOpenOptions& opt
     // generation as the live one. Until both publishes succeed, nothing about
     // the authoritative state has changed.
     if (current.present) {
+      require_repairable(current);
       quarantined.push_back(quarantine_file(store->paths_, store->paths_.snapshot));
     }
     publish_bytes(store->paths_.directory, store->paths_.snapshot, previous.bytes, StoreLayout::snapshot_file);
@@ -415,31 +492,35 @@ std::unique_ptr<AuthorityStore> AuthorityStore::open(const StoreOpenOptions& opt
     // Undamaged, but the floor is missing, unreadable, or below the generation.
     if (!floor.has_value()) {
       throw EpochError(ErrorCode::FloorMissing,
-                       "store " + store->paths_.directory.string() +
+                       "store " + path_text(store->paths_.directory) +
                            " holds a durable generation but no readable epoch floor: rollback cannot be excluded");
     }
     throw EpochError(ErrorCode::GenerationBelowFloor,
                      "the durable generation is below the floor: " + floor_violation_detail(current.image, *floor));
   } else if (current.present) {
     throw EpochError(current.damage_code,
-                     "damaged durable state in " + store->paths_.directory.string() + ": " + current.damage_detail);
+                     "damaged durable state in " + path_text(store->paths_.directory) + ": " + current.damage_detail);
+  } else if (previous.present && previous.valid) {
+    throw EpochError(ErrorCode::SnapshotMissing,
+                     "store " + path_text(store->paths_.directory) +
+                         " holds a retained previous generation but no current one");
   } else if (previous.present) {
     throw EpochError(previous.damage_code,
-                     "damaged durable state in " + store->paths_.directory.string() + ": " + previous.damage_detail);
+                     "damaged durable state in " + path_text(store->paths_.directory) + ": " + previous.damage_detail);
   } else if (floor_file.present && !floor.has_value()) {
     throw EpochError(floor_file.damage_code,
-                     "damaged durable state in " + store->paths_.directory.string() + ": " +
+                     "damaged durable state in " + path_text(store->paths_.directory) + ": " +
                          floor_file.damage_detail);
   } else if (floor.has_value()) {
     // A valid floor with no generation is the state a reinitialized store is in
     // until it is initialized again. The floor still bounds the epoch, so the
     // fresh instance can only start strictly above it.
     report = StoreReportFactory::make_recovery(
-        RecoveryOutcome::OpenedClean,
+        report.outcome(),
         "no durable generation is present; the durable floor bounds the epoch this instance may start at");
   } else if (floor_file.present) {
     throw EpochError(ErrorCode::SnapshotMissing,
-                     "store " + store->paths_.directory.string() + " holds an epoch floor but no durable generation");
+                     "store " + path_text(store->paths_.directory) + " holds an epoch floor but no durable generation");
   }
 
   if (!store->floor_asserted_) {
@@ -470,6 +551,9 @@ InitializationSeed AuthorityStore::seed() const {
     Result<Epoch> epoch = Epoch::from_value(floor_->epoch + 1);
     if (!epoch.has_value()) {
       throw EpochError(ErrorCode::EpochExhausted, "the recovered epoch floor is at its maximum value");
+    }
+    if (floor_->domain_instance == UINT64_MAX) {
+      throw EpochError(ErrorCode::CounterExhausted, "the recovered domain instance number is at its maximum value");
     }
     result.first_epoch = epoch.value();
     result.domain_instance = DomainInstanceNumber::from_trusted(floor_->domain_instance + 1);
@@ -507,6 +591,7 @@ DurableCommitReport AuthorityStore::commit(AuthorityImage& image) {
   const std::filesystem::path floor_temp = paths_.directory / next_temp_name(std::string(StoreLayout::floor_file));
 
   bool published = false;
+  bool floor_seeded = false;
   try {
     // 1. Write and flush the new generation into an exclusively created file.
     write_file_exclusive(snapshot_temp, std::span<const std::byte>(bytes));
@@ -525,6 +610,9 @@ DurableCommitReport AuthorityStore::commit(AuthorityImage& image) {
       throw EpochError(ErrorCode::CommitFailed,
                        "the temporary generation header does not match the committed values");
     }
+    // What the next open would refuse is refused here, while the previous
+    // generation is still in place.
+    (void)decode_image(verified_envelope.payload, limits_);
     reach_durable_fault_point(DurableFaultPoint::AfterTempVerify);
 
     // 3. Retain the superseded generation as the fallback copy. The bytes come
@@ -538,10 +626,27 @@ DurableCommitReport AuthorityStore::commit(AuthorityImage& image) {
     }
     reach_durable_fault_point(DurableFaultPoint::AfterRetainPrevious);
 
+    // The first generation of a store has no floor yet. One without a snapshot
+    // digest goes first, so an interruption between the two never leaves a
+    // generation without a floor.
+    if (!initialized_ && !floor_.has_value()) {
+      FloorData first;
+      first.domain = image.domain;
+      first.domain_instance = image.domain_instance;
+      first.epoch = image.epoch;
+      first.generation = next_generation;
+      first.snapshot_digest = Sha256Digest::zero();
+      floor_seeded = true;
+      publish_floor(paths_, first);
+      sync_directory(paths_.directory);
+    }
+
     // 4. Publish atomically: the live file is replaced in one step, so a crash
     //    can never leave the store without a readable generation.
     atomic_replace(snapshot_temp, paths_.snapshot);
     published = true;
+    // The generation reaches the device before the floor that names it.
+    sync_directory(paths_.directory);
     reach_durable_fault_point(DurableFaultPoint::AfterPublish);
 
     // 5. Publish the floor. This is the step that makes rollback below the
@@ -556,8 +661,16 @@ DurableCommitReport AuthorityStore::commit(AuthorityImage& image) {
     floor_envelope.generation = next_generation;
     floor_envelope.epoch = image.epoch;
     floor_envelope.payload = encode_floor(floor);
-    write_file_exclusive(floor_temp, std::span<const std::byte>(encode_envelope(floor_envelope, kMaxFloorFileBytes)));
-    atomic_replace(floor_temp, paths_.floor);
+    const std::vector<std::byte> floor_bytes = encode_envelope(floor_envelope, kMaxFloorFileBytes);
+    try {
+      write_file_exclusive(floor_temp, std::span<const std::byte>(floor_bytes));
+      atomic_replace(floor_temp, paths_.floor);
+    } catch (...) {
+      // The commit is refused, so its generation must not be what a later open
+      // or a reader finds.
+      published = !withdraw_generation();
+      throw;
+    }
     reach_durable_fault_point(DurableFaultPoint::AfterFloorWrite);
     sync_directory(paths_.directory);
 
@@ -583,17 +696,35 @@ DurableCommitReport AuthorityStore::commit(AuthorityImage& image) {
     remove_file_if_exists(previous_temp);
     if (!published) {
       remove_file_if_exists(snapshot_temp);
+      if (floor_seeded) {
+        remove_file_if_exists(paths_.floor);
+      }
     }
     throw;
   }
 }
 
+bool AuthorityStore::withdraw_generation() noexcept {
+  try {
+    if (initialized_) {
+      publish_bytes(paths_.directory, paths_.snapshot, snapshot_bytes_cache_, StoreLayout::snapshot_file);
+    } else {
+      remove_file_if_exists(paths_.snapshot);
+    }
+    sync_directory(paths_.directory);
+    return initialized_ || !path_exists(paths_.snapshot);
+  } catch (...) {
+    // The refused generation is complete and stays until the next commit.
+    return false;
+  }
+}
+
 StoreInspection AuthorityStore::inspect(const std::filesystem::path& directory) {
   if (directory.empty() || !path_exists(directory)) {
-    throw EpochError(ErrorCode::StoreNotFound, "store directory " + directory.string() + " does not exist");
+    throw EpochError(ErrorCode::StoreNotFound, "store directory " + path_text(directory) + " does not exist");
   }
   if (!directory_exists(directory)) {
-    throw EpochError(ErrorCode::PathInvalid, "store path " + directory.string() + " is not a directory");
+    throw EpochError(ErrorCode::PathInvalid, "store path " + path_text(directory) + " is not a directory");
   }
 
   const StorePaths paths = StorePaths::for_directory(directory);
@@ -603,7 +734,8 @@ StoreInspection AuthorityStore::inspect(const std::filesystem::path& directory) 
   auto note_problem = [&inspection](std::string problem) { inspection.problems_.push_back(std::move(problem)); };
 
   std::optional<FloorData> floor;
-  LoadedFile floor_file = load_envelope_file(paths.floor, kMaxFloorFileBytes);
+  StoreFiles files = load_store_files(paths, limits, true);
+  LoadedFile& floor_file = files.floor;
   if (floor_file.present) {
     if (!floor_file.valid) {
       note_problem("floor: " + floor_file.damage_detail);
@@ -618,11 +750,11 @@ StoreInspection AuthorityStore::inspect(const std::filesystem::path& directory) 
     }
   }
 
-  LoadedGeneration current = load_generation(paths.snapshot, limits);
+  LoadedGeneration& current = files.current;
   if (current.present && !current.valid) {
     note_problem("current generation: " + current.damage_detail);
   }
-  LoadedGeneration previous = load_generation(paths.previous, limits);
+  LoadedGeneration& previous = files.previous;
   if (previous.present && !previous.valid) {
     note_problem("previous generation: " + previous.damage_detail);
   }

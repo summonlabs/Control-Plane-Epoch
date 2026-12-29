@@ -99,7 +99,7 @@ Status encode_frame(const Frame& frame, std::vector<std::byte>& out, std::size_t
   return Unit{};
 }
 
-Result<Frame> decode_frame(std::span<const std::byte> bytes, std::size_t max_payload_bytes) {
+Result<FrameHeader> decode_frame_header(std::span<const std::byte> bytes, std::size_t max_payload_bytes) {
   if (bytes.size() < frame_header_bytes) {
     return Explanation(ErrorCode::FrameTruncated, "frame is shorter than its header");
   }
@@ -138,6 +138,15 @@ Result<Frame> decode_frame(std::span<const std::byte> bytes, std::size_t max_pay
     return Explanation(ErrorCode::FrameTooLarge, "frame payload length " + std::to_string(header.payload_length) +
                                                      " exceeds the bound of " + std::to_string(max_payload_bytes));
   }
+  return header;
+}
+
+Result<Frame> decode_frame(std::span<const std::byte> bytes, std::size_t max_payload_bytes) {
+  const Result<FrameHeader> checked = decode_frame_header(bytes, max_payload_bytes);
+  if (!checked.has_value()) {
+    return checked.rejection();
+  }
+  const FrameHeader& header = checked.value();
   const std::size_t expected = frame_header_bytes + header.payload_length;
   if (bytes.size() != expected) {
     return Explanation(ErrorCode::FrameTruncated, "frame is " + std::to_string(bytes.size()) +

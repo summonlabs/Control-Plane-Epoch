@@ -3,6 +3,7 @@
 #include "core.hpp"
 
 #include <algorithm>
+#include <system_error>
 #include <utility>
 
 #include "durable.hpp"
@@ -103,19 +104,130 @@ void hash_provenance_input(Sha256& hasher, const ProvenanceInput& input) {
   return authority_class == AuthorityClass::Mutation || authority_class == AuthorityClass::Observation;
 }
 
+[[nodiscard]] bool within_vocabulary(std::uint32_t value, std::uint32_t maximum) noexcept {
+  return value != 0 && value <= maximum;
+}
+
 [[nodiscard]] bool contains_digest(const std::vector<Sha256Digest>& digests, const Sha256Digest& digest) {
   return std::find(digests.begin(), digests.end(), digest) != digests.end();
 }
 
+/// A counter that cannot be advanced refuses the command. Zero means absent in
+/// every durable counter, so a value that wrapped would be published in a
+/// generation that its own reader refuses.
+[[nodiscard]] std::optional<Explanation> exhausted_counter(std::uint64_t value, std::string_view what) {
+  if (value == UINT64_MAX) {
+    return Explanation(ErrorCode::CounterExhausted, "the " + std::string(what) + " counter is exhausted");
+  }
+  return std::nullopt;
+}
+
+/// First field of a grant outcome in its compact form. A grant identifier is
+/// never zero, so no other recorded outcome begins like this.
+constexpr std::uint64_t kCompactGrantOutcome = 0;
+
+/// The recorded outcome of an acquisition. A grant may cover
+/// max_scopes_per_authority names of max_identifier_length bytes, which is more
+/// than one result blob holds. Such an outcome names its scopes by their position
+/// in the domain's declared scopes, which never change; every other outcome keeps
+/// the plain form.
+[[nodiscard]] std::vector<std::byte> encode_grant_outcome(const GrantData& grant,
+                                                          const std::vector<std::string>& declared_scopes) {
+  CanonicalWriter plain(max_snapshot_bytes);
+  encode_grant(plain, grant);
+  if (plain.size() <= max_idempotency_blob_bytes) {
+    return plain.take();
+  }
+  CanonicalWriter compact(max_idempotency_blob_bytes);
+  compact.u64(kCompactGrantOutcome);
+  compact.u32(static_cast<std::uint32_t>(grant.scopes.size()));
+  for (const std::string& scope : grant.scopes) {
+    const auto position = std::lower_bound(declared_scopes.begin(), declared_scopes.end(), scope);
+    compact.u32(static_cast<std::uint32_t>(position - declared_scopes.begin()));
+  }
+  GrantData first_scope_only = grant;
+  first_scope_only.scopes.resize(1);
+  encode_grant(compact, first_scope_only);
+  return compact.take();
+}
+
+[[nodiscard]] GrantData decode_grant_outcome(std::span<const std::byte> blob,
+                                             const std::vector<std::string>& declared_scopes) {
+  CanonicalReader reader(blob, max_idempotency_blob_bytes);
+  if (reader.u64() != kCompactGrantOutcome) {
+    CanonicalReader plain(blob, max_idempotency_blob_bytes);
+    GrantData grant = decode_grant(plain);
+    plain.expect_end();
+    return grant;
+  }
+  const std::uint32_t count = reader.u32();
+  if (count > max_scopes_per_authority) {
+    throw EpochError(ErrorCode::IntegrityLimitExceeded, "a recorded grant outcome covers too many scopes");
+  }
+  std::vector<std::string> scopes;
+  scopes.reserve(count);
+  for (std::uint32_t index = 0; index < count; ++index) {
+    const std::uint32_t position = reader.u32();
+    if (position >= declared_scopes.size()) {
+      throw EpochError(ErrorCode::CountMismatch, "a recorded grant outcome covers an undeclared scope");
+    }
+    scopes.push_back(declared_scopes[position]);
+  }
+  GrantData grant = decode_grant(reader);
+  reader.expect_end();
+  grant.scopes = std::move(scopes);
+  verify_record_digest(grant, "grant result");
+  return grant;
+}
+
+/// Position in the mutation ledger at which a recorded outcome was produced, or 0
+/// when the blob is not an outcome this repository records. A blob does not name
+/// its command, so each form is tried; the digest inside it settles which one it is.
+[[nodiscard]] std::uint64_t recorded_outcome_sequence(const std::vector<std::byte>& blob,
+                                                      const std::vector<std::string>& declared_scopes) {
+  const std::span<const std::byte> bytes(blob);
+  try {
+    CanonicalReader reader(bytes, max_idempotency_blob_bytes);
+    const ControllerRegistration registration = decode_registration(reader, true);
+    reader.expect_end();
+    return registration.sequence().value();
+  } catch (const EpochError&) {
+  }
+  try {
+    const GrantData grant = decode_grant_outcome(bytes, declared_scopes);
+    verify_record_digest(grant, "grant result");
+    return grant.sequence;
+  } catch (const EpochError&) {
+  }
+  try {
+    CanonicalReader reader(bytes, max_idempotency_blob_bytes);
+    const RevocationData revocation = decode_revocation(reader);
+    reader.expect_end();
+    verify_record_digest(revocation, "revocation result");
+    return revocation.provenance.recorded_sequence;
+  } catch (const EpochError&) {
+  }
+  try {
+    CanonicalReader reader(bytes, max_idempotency_blob_bytes);
+    const TransitionData transition = decode_transition(reader);
+    reader.expect_end();
+    verify_record_digest(transition, "transition result");
+    return transition.provenance.recorded_sequence;
+  } catch (const EpochError&) {
+  }
+  return 0;
+}
+
 }  // namespace
 
-AuthorityCore::AuthorityCore(const StoreOpenOptions& options) : store_(AuthorityStore::open(options)) {}
+AuthorityCore::AuthorityCore(const StoreOpenOptions& options)
+    : store_(AuthorityStore::open(options)), recovery_(store_->report()) {}
 AuthorityCore::~AuthorityCore() { close(); }
 
 const RecoveryReport& AuthorityCore::recovery() const {
   std::lock_guard<std::mutex> guard(mutex_);
   require_open();
-  return store_->report();
+  return recovery_;
 }
 
 bool AuthorityCore::initialized() const {
@@ -235,9 +347,17 @@ void AuthorityCore::trim_idempotency(AuthorityImage& image) {
   // Oldest first out. The records are kept in key order, so the first record is
   // the oldest only among the keys of one controller incarnation: evicting it
   // discarded the outcome that had just been recorded whenever that key sorted
-  // first, and a retry of the command was then applied a second time. Outcomes
-  // read from the durable generation leave first, in their stored order, and
-  // outcomes recorded by this process leave in the order they were recorded.
+  // first, and a retry of the command was then applied a second time. The age of
+  // an outcome is its position in the mutation ledger. The durable generation does
+  // not store it beside the key, but every outcome carries it, so outcomes read
+  // from a generation leave in the order they were recorded, too.
+  if (image.idempotency.size() > max_idempotency_records) {
+    for (IdempotencyData& entry : image.idempotency) {
+      if (entry.arrival == 0) {
+        entry.arrival = recorded_outcome_sequence(entry.result_blob, image.declared_scopes);
+      }
+    }
+  }
   while (image.idempotency.size() > max_idempotency_records) {
     const auto oldest = std::min_element(
         image.idempotency.begin(), image.idempotency.end(),
@@ -273,6 +393,18 @@ std::optional<Explanation> AuthorityCore::validate_provenance_input(const Proven
   if (input.source().empty()) {
     return Explanation(ErrorCode::IdentifierEmpty, std::string(what) + " has an empty source");
   }
+  if (!within_vocabulary(static_cast<std::uint32_t>(input.kind()), max_provenance_source_kind)) {
+    return Explanation(ErrorCode::InvalidArgument,
+                       std::string(what) + " source kind " +
+                           std::to_string(static_cast<std::uint32_t>(input.kind())) +
+                           " is outside the provenance source kind domain");
+  }
+  if (input.external().has_value()) {
+    const Result<ExternalRef> external = ExternalRef::parse(input.external()->kind(), input.external()->value());
+    if (!external.has_value()) {
+      return external.rejection();
+    }
+  }
   return std::nullopt;
 }
 
@@ -302,7 +434,8 @@ void AuthorityCore::record_idempotent(AuthorityImage& image, const IdempotencyKe
   entry.sequence = key.sequence().value();
   entry.command_digest = command_digest;
   entry.result_blob = std::move(result_blob);
-  entry.arrival = ++idempotency_arrivals_;
+  // The command has already taken its position in the mutation ledger.
+  entry.arrival = image.next_mutation_sequence - 1;
   if (entry.result_blob.size() > max_idempotency_blob_bytes) {
     throw EpochError(ErrorCode::SizeLimitExceeded, "the idempotency result blob exceeds its bound");
   }
@@ -334,6 +467,7 @@ void AuthorityCore::commit_image(AuthorityImage image) {
 
 std::optional<DurableCommitReport> AuthorityCore::last_commit() const {
   std::lock_guard<std::mutex> guard(mutex_);
+  require_open();
   return last_commit_;
 }
 
@@ -685,6 +819,9 @@ Result<ControllerRegistration> AuthorityCore::register_controller(RegisterContro
   if (auto bad = validate_provenance_input(request.provenance, "registration provenance")) {
     return *bad;
   }
+  if (request.idempotency.has_value() && request.idempotency->empty()) {
+    return Explanation(ErrorCode::InvalidArgument, "the idempotency key is not set");
+  }
 
   const Sha256Digest command_digest = digest_register(request.controller, request.provenance);
   if (request.idempotency.has_value()) {
@@ -703,6 +840,10 @@ Result<ControllerRegistration> AuthorityCore::register_controller(RegisterContro
       reader.expect_end();
       return replayed;
     }
+  }
+
+  if (auto exhausted = exhausted_counter(image().next_mutation_sequence, "mutation sequence")) {
+    return *exhausted;
   }
 
   AuthorityImage next = image();
@@ -753,7 +894,12 @@ Result<ControllerRegistration> AuthorityCore::register_controller(RegisterContro
         ControllerIncarnationId::derive(FacilityAuthorityDomainId::from_trusted(next.domain), request.controller,
                                         IncarnationNumber::from_trusted(controller->incarnation_number))
             .digest();
-    controller->incarnation_state = IncarnationState::Current;
+    // A revocation may reach above the incarnation that was current when it was
+    // issued. An incarnation it covers is fenced from the start.
+    controller->incarnation_state = controller->revocation_through_incarnation.has_value() &&
+                                            *controller->revocation_through_incarnation >= controller->incarnation_number
+                                        ? IncarnationState::Revoked
+                                        : IncarnationState::Current;
     controller->registration_count += 1;
     controller->latest_registered_epoch = next.epoch;
     controller->latest_registration_provenance =
@@ -801,6 +947,9 @@ Result<AuthorityGrantView> AuthorityCore::acquire_authority(AcquireAuthorityRequ
   if (auto bad = validate_provenance_input(request.provenance, "grant provenance")) {
     return *bad;
   }
+  if (request.idempotency.has_value() && request.idempotency->empty()) {
+    return Explanation(ErrorCode::InvalidArgument, "the idempotency key is not set");
+  }
   for (const ScopeName& scope : request.scopes.scopes()) {
     if (!scope_declared(image(), scope.view())) {
       return Explanation(ErrorCode::ScopeUnknown, "scope '" + scope.to_string() +
@@ -818,9 +967,7 @@ Result<AuthorityGrantView> AuthorityCore::acquire_authority(AcquireAuthorityRequ
       return recorded.rejection();
     }
     if (recorded.value().has_value()) {
-      CanonicalReader reader(std::span<const std::byte>(*recorded.value()), max_idempotency_blob_bytes);
-      GrantData grant = decode_grant(reader);
-      reader.expect_end();
+      const GrantData grant = decode_grant_outcome(*recorded.value(), image().declared_scopes);
       Result<AuthorityGrantView> view =
           to_grant_view(grant, FacilityAuthorityDomainId::from_trusted(image().domain));
       if (!view.has_value()) {
@@ -870,6 +1017,12 @@ Result<AuthorityGrantView> AuthorityCore::acquire_authority(AcquireAuthorityRequ
                                                          " already holds " + std::to_string(live_grant_count(image())) +
                                                          " live grants, which is its bound");
   }
+  if (auto exhausted = exhausted_counter(image().next_grant_id, "grant identifier")) {
+    return *exhausted;
+  }
+  if (auto exhausted = exhausted_counter(image().next_mutation_sequence, "mutation sequence")) {
+    return *exhausted;
+  }
 
   AuthorityImage next = image();
   // A fenced grant keeps its record for attribution until the epoch advances,
@@ -910,9 +1063,7 @@ Result<AuthorityGrantView> AuthorityCore::acquire_authority(AcquireAuthorityRequ
     return view.rejection();
   }
   if (request.idempotency.has_value()) {
-    CanonicalWriter writer(max_idempotency_blob_bytes);
-    encode_grant(writer, grant);
-    record_idempotent(next, *request.idempotency, command_digest, writer.take());
+    record_idempotent(next, *request.idempotency, command_digest, encode_grant_outcome(grant, next.declared_scopes));
   }
   commit_image(std::move(next));
   return view;
@@ -930,6 +1081,11 @@ Result<EpochTransitionRecord> AuthorityCore::advance_epoch(AdvanceEpochRequest r
 
   if (auto bad = validate_provenance_input(request.provenance, "transition provenance")) {
     return *bad;
+  }
+  if (!within_vocabulary(static_cast<std::uint32_t>(request.reason), max_epoch_transition_reason)) {
+    return Explanation(ErrorCode::InvalidArgument,
+                       "the epoch transition reason " + std::to_string(static_cast<std::uint32_t>(request.reason)) +
+                           " is outside the transition reason domain");
   }
   if (request.idempotency.has_value()) {
     if (request.idempotency->controller() != request.authority.controller() ||
@@ -972,6 +1128,9 @@ Result<EpochTransitionRecord> AuthorityCore::advance_epoch(AdvanceEpochRequest r
   Result<Epoch> successor = Epoch::from_trusted(image().epoch).successor();
   if (!successor.has_value()) {
     return successor.rejection();
+  }
+  if (auto exhausted = exhausted_counter(image().next_mutation_sequence, "mutation sequence")) {
+    return *exhausted;
   }
 
   AuthorityImage next = image();
@@ -1022,6 +1181,14 @@ Result<RevocationRecord> AuthorityCore::revoke_authority(RevokeAuthorityRequest 
   }
   if (request.target.controller().empty()) {
     return Explanation(ErrorCode::IdentifierEmpty, "the revocation target controller is empty");
+  }
+  if (request.target.through_incarnation().has_value() && !request.target.through_incarnation()->is_set()) {
+    return Explanation(ErrorCode::InvalidArgument, "the highest incarnation to fence is not set");
+  }
+  if (!within_vocabulary(static_cast<std::uint32_t>(request.reason), max_revocation_reason)) {
+    return Explanation(ErrorCode::InvalidArgument,
+                       "the revocation reason " + std::to_string(static_cast<std::uint32_t>(request.reason)) +
+                           " is outside the revocation reason domain");
   }
   if (request.idempotency.has_value()) {
     if (request.idempotency->controller() != request.authority.controller() ||
@@ -1127,6 +1294,12 @@ Result<RevocationRecord> AuthorityCore::revoke_authority(RevokeAuthorityRequest 
     target->record_digest = compute_controller_digest(*target);
   }
 
+  if (auto exhausted = exhausted_counter(next.revocation_count, "revocation sequence")) {
+    return *exhausted;
+  }
+  if (auto exhausted = exhausted_counter(next.next_mutation_sequence, "mutation sequence")) {
+    return *exhausted;
+  }
   revocation.provenance = make_provenance_data(next, request.provenance, allocate_sequence(next));
   revocation.record_digest = compute_revocation_digest(revocation);
   next.revocations.push_back(revocation);
@@ -1198,6 +1371,19 @@ Result<RecoveryQualification> AuthorityCore::qualify_recovered_state(const Recov
                                              "the producing incarnation is permanently fenced: " +
                                                  (controller_revoked ? std::string("the controller is revoked")
                                                                      : std::string("a newer incarnation is current"))),
+                                 std::nullopt, false);
+  }
+  // The current incarnation did not exist before the epoch it was registered in,
+  // so it cannot have survived the change from an earlier one.
+  if (claim.producing_epoch().value() < producer->latest_registered_epoch) {
+    return RecoveryQualification(RecoveredStateVerdict::Rejected,
+                                 Explanation(ErrorCode::RecoveredRejectedUnknownIncarnation,
+                                             "incarnation " + claim.producer_incarnation().to_hex() +
+                                                 " of controller '" + producer->controller +
+                                                 "' was registered in epoch " +
+                                                 std::to_string(producer->latest_registered_epoch) +
+                                                 ", after the claimed producing epoch " +
+                                                 claim.producing_epoch().to_string()),
                                  std::nullopt, false);
   }
 
@@ -1390,6 +1576,16 @@ void AuthorityCore::write_snapshot_artifact(const std::filesystem::path& path) c
   if (path.empty()) {
     throw EpochError(ErrorCode::PathInvalid, "the snapshot artifact path is empty");
   }
+  // An artifact is a copy beside the store. Over the floor or the lock of this very
+  // store it would leave a directory that can never be opened again.
+  for (const std::string_view owned : {StoreLayout::snapshot_file, StoreLayout::previous_snapshot_file,
+                                       StoreLayout::floor_file, StoreLayout::lock_file}) {
+    std::error_code absent;
+    if (std::filesystem::equivalent(path, store_->directory() / std::string(owned), absent)) {
+      throw EpochError(ErrorCode::PathInvalid,
+                       "the snapshot artifact path names '" + std::string(owned) + "' of the store itself");
+    }
+  }
 
   const AuthorityImage& img = image();
   FileEnvelope envelope;
@@ -1399,7 +1595,10 @@ void AuthorityCore::write_snapshot_artifact(const std::filesystem::path& path) c
   const std::vector<std::byte> bytes = encode_envelope(envelope, max_snapshot_bytes + envelope_header_bytes);
 
   const std::filesystem::path directory = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
-  const std::filesystem::path temporary = directory / next_temp_name(path.filename().string());
+  // The name is extended as a path: not every name has a form in the code page.
+  std::filesystem::path temporary_name = path.filename();
+  temporary_name += next_temp_name(std::string_view{});
+  const std::filesystem::path temporary = directory / temporary_name;
   try {
     write_file_exclusive(temporary, std::span<const std::byte>(bytes));
     atomic_replace(temporary, path);

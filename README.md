@@ -225,9 +225,14 @@ transactional path before it is reported as accepted
    number of times while a reader or a filter driver transiently holds the
    target open; every other failure is reported immediately;
 6. publish the durable floor, naming the new generation, epoch, and snapshot
-   digest;
+   digest. When this fails, the commit is refused and the superseded generation
+   is put back as the live one;
 7. flush the directory (a no-op on Windows, where the replace is already
    write-through).
+
+The first generation of a store has no floor yet, so a floor without a snapshot
+digest is published in front of it: an interrupted initialization leaves either
+no domain or the complete one.
 
 Only after the floor has been published and the directory flushed does the store
 report success and move its in-memory authoritative state forward. A commit is
@@ -253,7 +258,8 @@ the floor is refused with `integrity.generation_below_floor`.
   the floor the open is refused with `integrity.generation_below_floor`.
 * `reinitialize-domain` — quarantine the damaged durable files and initialize a
   fresh durable instance of the domain at an epoch strictly above every
-  recoverable floor value. This requires an explicit operator epoch assertion
+  recoverable floor value. The files are copied to the quarantine, the new floor
+  is published, and only then are they removed. This requires an explicit operator epoch assertion
   (`StoreOpenOptions::asserted_epoch_floor`) whenever no floor value can be read
   at all (`persistence.asserted_epoch_floor_required`); an assertion below a
   floor that *is* readable is rejected rather than clamped
@@ -567,6 +573,7 @@ control-plane-epoch-controller --endpoint HOST:PORT --controller ID --action ACT
   --through N                      highest incarnation fenced (revoke)
   --grant N                        grant being revoked (revoke)
   --class CLASS                    mutation | observation (default mutation)
+  --reason REASON                  recorded reason (advance, revoke; default operator_request)
   --epoch N                        expected epoch (advance) or producing epoch (qualify)
   --incarnation HEX                incarnation identity (qualify)
   --digest HEX                     content digest (qualify)
@@ -576,7 +583,8 @@ control-plane-epoch-controller --endpoint HOST:PORT --controller ID --action ACT
 
 control-plane-epoch-cli COMMAND [options]
   read-only (no writer lock):
-    status | verify | controllers | grants | history | revocations   --store DIR [--from X] [--limit N]
+    status | verify   --store DIR
+    controllers | grants | history | revocations   --store DIR [--from X] [--limit N]
     recovery     --store DIR [--recovery-policy P] [--asserted-epoch-floor N]
     inspect-token --token TEXT
     snapshot     --store DIR --out FILE
@@ -594,7 +602,10 @@ control-plane-epoch-cli COMMAND [options]
 
 `--sponsor-file FILE` is accepted wherever `--sponsor` is, `--token-file FILE`
 wherever `--token` is, and `--note TEXT` attaches a provenance note; none of the
-three appears in the printed usage.
+three appears in the printed usage. An option that the command or action does not
+use is a usage error, never ignored. With `--init` on a store that already holds a
+domain, the runtime serves that domain; `--domain`, `--root`, or `--scopes` that
+differ from it are rejected with `persistence.already_initialized`.
 
 **Exit codes are stable** (`apps/tool_support.hpp`):
 
@@ -679,7 +690,8 @@ result.
 The suites are built and registered by `tests/CMakeLists.txt` as one CTest test
 that runs the whole harness, which prints one `[pass] suite.name` or
 `[fail] suite.name: ...` line per case and a final `executed=<N> failed=<M>`
-summary. There is no timeout property, no watchdog, and no timer anywhere in the
+summary. The programs under `tests/contract/` are registered beside it, one for
+each subject of this document, and run one case alone with `--case <name>`. There is no timeout property, no watchdog, and no timer anywhere in the
 harness: a case that waits for a child process blocks until the child produces
 the expected line, and a child that exits first becomes an explicit assertion
 failure. A hanging test is treated as a defect and surfaces as a hang. The
@@ -815,14 +827,12 @@ power loss is simulated, and no case claims to have survived one.
   rejection is asserted by exact code and asserted twice for an identical
   explanation.
 
-**Coverage that does not exist.** The `limits` suite is a single regression case
-about `recovery()` after `close()`; it does not exercise the bounds in
-`limits.hpp`. Those bounds are exercised across the persistence, corruption,
-idempotency, protocol, adversarial, identity, and authority_scope suites. The
-retention bounds for the transition and revocation ledgers are implemented but no
-case crosses them (the idempotency window is crossed). No case provokes a
-request-id mismatch, `server.busy`, `server.not_running`, or
-`server.already_running`. No case runs concurrent *processes* mutating the same
+**Coverage that does not exist.** The bounds in `limits.hpp` are exercised across
+the limits, persistence, corruption, idempotency, protocol, adversarial,
+identity, and authority_scope suites and the contract programs. The retention
+bound of the transition ledger is implemented but no case crosses it (those of
+the revocations and of the idempotency window are crossed). No case provokes
+`server.busy`, `server.not_running`, or `server.already_running`. No case runs concurrent *processes* mutating the same
 store — the only multi-process mutation claim is that a second writer is refused.
 
 **Sanitizer and static-analysis configuration.** The repository ships four CMake

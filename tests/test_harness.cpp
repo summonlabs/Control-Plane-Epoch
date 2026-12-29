@@ -21,7 +21,9 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
 #include <csignal>
+#include <fcntl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -39,16 +41,55 @@ namespace {
   return stream.str();
 }
 
-[[nodiscard]] std::string shell_join(const std::filesystem::path& executable,
-                                     const std::vector<std::string>& arguments) {
-  std::string command = "\"" + executable.string() + "\"";
+#if defined(_WIN32)
+
+/// Text of an argument for the operating system: UTF-8, or the code page for a
+/// caller that passes path::string().
+[[nodiscard]] std::wstring wide(const std::string& text) {
+  if (text.empty()) {
+    return std::wstring();
+  }
+  UINT code_page = CP_UTF8;
+  int length = ::MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
+                                     nullptr, 0);
+  if (length <= 0) {
+    code_page = CP_ACP;
+    length = ::MultiByteToWideChar(code_page, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+  }
+  std::wstring result(static_cast<std::size_t>(length), L'\0');
+  ::MultiByteToWideChar(code_page, 0, text.data(), static_cast<int>(text.size()), result.data(), length);
+  return result;
+}
+
+/// Quotes one argument so that the child's start code reads exactly this text:
+/// backslashes count only in front of a quotation mark, where they are doubled.
+void append_quoted(std::wstring& command, const std::wstring& argument) {
+  command.push_back(L'"');
+  std::size_t backslashes = 0;
+  for (const wchar_t character : argument) {
+    if (character == L'\\') {
+      ++backslashes;
+      continue;
+    }
+    command.append(character == L'"' ? (backslashes * 2) + 1 : backslashes, L'\\');
+    backslashes = 0;
+    command.push_back(character);
+  }
+  command.append(backslashes * 2, L'\\');
+  command.push_back(L'"');
+}
+
+[[nodiscard]] std::wstring command_line(const std::filesystem::path& executable,
+                                        const std::vector<std::string>& arguments) {
+  std::wstring command = L"\"" + executable.wstring() + L"\"";
   for (const std::string& argument : arguments) {
-    command += " \"";
-    command += argument;
-    command += "\"";
+    command.push_back(L' ');
+    append_quoted(command, wide(argument));
   }
   return command;
 }
+
+#endif
 
 }  // namespace
 
@@ -101,6 +142,27 @@ int run_all(const std::string& filter, const std::string& skip) {
   return failures;
 }
 
+int run_case(const std::string& name) {
+  int executed = 0;
+  int failures = 0;
+  for (const TestCase& test : registry()) {
+    if (test.name != name) {
+      continue;
+    }
+    ++executed;
+    try {
+      test.body();
+      std::cout << "[pass] " << test.suite << '.' << test.name << '\n';
+    } catch (const std::exception& error) {
+      ++failures;
+      std::cout << "[fail] " << test.suite << '.' << test.name << ": " << error.what() << '\n';
+    }
+  }
+  std::cout << "executed=" << executed << " failed=" << failures << '\n';
+  std::cout.flush();
+  return executed == 0 ? 2 : failures;
+}
+
 TempDirectory::TempDirectory() {
   const std::filesystem::path base = std::filesystem::temp_directory_path();
   path_ = base / ("control-plane-epoch-test-" + random_suffix());
@@ -120,7 +182,8 @@ std::filesystem::path TempDirectory::file(const std::string& name) const { retur
 
 #if defined(_WIN32)
 
-ChildProcess::ChildProcess(const std::filesystem::path& executable, const std::vector<std::string>& arguments) {
+ChildProcess::ChildProcess(const std::filesystem::path& executable, const std::vector<std::string>& arguments,
+                           bool output_readable) {
   SECURITY_ATTRIBUTES attributes{};
   attributes.nLength = sizeof(attributes);
   attributes.bInheritHandle = TRUE;
@@ -135,28 +198,49 @@ ChildProcess::ChildProcess(const std::filesystem::path& executable, const std::v
   }
   ::SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0);
   ::SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT, 0);
+  if (!output_readable) {
+    ::CloseHandle(stdout_read);
+    stdout_read = nullptr;
+  }
 
-  std::string command = shell_join(executable, arguments);
-  std::vector<char> mutable_command(command.begin(), command.end());
-  mutable_command.push_back('\0');
+  // The child inherits exactly these two handles. Without the list it would also
+  // take the pipe ends of a child that another thread is starting right now, and
+  // that child's output would never end.
+  HANDLE inherited[] = {stdout_write, stdin_read};
+  SIZE_T list_bytes = 0;
+  ::InitializeProcThreadAttributeList(nullptr, 1, 0, &list_bytes);
+  std::vector<unsigned char> list_storage(list_bytes);
+  auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(list_storage.data());
+  const bool listed = ::InitializeProcThreadAttributeList(list, 1, 0, &list_bytes) != 0;
+  const bool ready = listed && ::UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited,
+                                                           sizeof(inherited), nullptr, nullptr) != 0;
 
-  STARTUPINFOA startup{};
-  startup.cb = sizeof(startup);
-  startup.dwFlags = STARTF_USESTDHANDLES;
-  startup.hStdOutput = stdout_write;
-  startup.hStdError = stdout_write;
-  startup.hStdInput = stdin_read;
+  STARTUPINFOEXW startup{};
+  startup.StartupInfo.cb = sizeof(startup);
+  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  startup.StartupInfo.hStdOutput = stdout_write;
+  startup.StartupInfo.hStdError = stdout_write;
+  startup.StartupInfo.hStdInput = stdin_read;
+  startup.lpAttributeList = list;
 
+  std::wstring command = command_line(executable, arguments);
   PROCESS_INFORMATION process{};
-  const BOOL created = ::CreateProcessA(nullptr, mutable_command.data(), nullptr, nullptr, TRUE,
-                                        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
+  const BOOL created = ready ? ::CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
+                                                CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr,
+                                                &startup.StartupInfo, &process)
+                             : FALSE;
+  const unsigned long error = ::GetLastError();
+  if (listed) {
+    ::DeleteProcThreadAttributeList(list);
+  }
   ::CloseHandle(stdout_write);
   ::CloseHandle(stdin_read);
   if (created == 0) {
-    ::CloseHandle(stdout_read);
+    if (stdout_read != nullptr) {
+      ::CloseHandle(stdout_read);
+    }
     ::CloseHandle(stdin_write);
-    throw Failure("could not start " + executable.string() + " (error " +
-                  std::to_string(::GetLastError()) + ")");
+    throw Failure("could not start a child process (error " + std::to_string(error) + ")");
   }
 
   ::CloseHandle(process.hThread);
@@ -273,6 +357,13 @@ void ChildProcess::close_stdin() noexcept {
   }
 }
 
+void ChildProcess::close_stdout() noexcept {
+  if (stdout_read_ != nullptr) {
+    ::CloseHandle(static_cast<HANDLE>(stdout_read_));
+    stdout_read_ = nullptr;
+  }
+}
+
 void ChildProcess::terminate() {
   if (process_ != nullptr && !reaped_) {
     ::TerminateProcess(static_cast<HANDLE>(process_), 1);
@@ -299,11 +390,24 @@ bool ChildProcess::running() { return !exited(); }
 
 #else
 
-ChildProcess::ChildProcess(const std::filesystem::path& executable, const std::vector<std::string>& arguments) {
+ChildProcess::ChildProcess(const std::filesystem::path& executable, const std::vector<std::string>& arguments,
+                           bool output_readable) {
+  // A child that has gone is a failed write here, not the end of the test program.
+  ::signal(SIGPIPE, SIG_IGN);
+
   int stdout_pipe[2] = {-1, -1};
   int stdin_pipe[2] = {-1, -1};
   if (::pipe(stdout_pipe) != 0 || ::pipe(stdin_pipe) != 0) {
     throw Failure("could not create child pipes");
+  }
+  // No later child may hold these ends open: a closed standard input would never
+  // become an end of input, and output would never end.
+  for (const int descriptor : {stdout_pipe[0], stdout_pipe[1], stdin_pipe[0], stdin_pipe[1]}) {
+    ::fcntl(descriptor, F_SETFD, FD_CLOEXEC);
+  }
+  if (!output_readable) {
+    ::close(stdout_pipe[0]);
+    stdout_pipe[0] = -1;
   }
 
   const pid_t pid = ::fork();
@@ -311,13 +415,10 @@ ChildProcess::ChildProcess(const std::filesystem::path& executable, const std::v
     throw Failure("could not fork");
   }
   if (pid == 0) {
+    ::signal(SIGPIPE, SIG_DFL);
     ::dup2(stdin_pipe[0], STDIN_FILENO);
     ::dup2(stdout_pipe[1], STDOUT_FILENO);
     ::dup2(stdout_pipe[1], STDERR_FILENO);
-    ::close(stdin_pipe[0]);
-    ::close(stdin_pipe[1]);
-    ::close(stdout_pipe[0]);
-    ::close(stdout_pipe[1]);
 
     std::vector<char*> argv;
     std::string program = executable.string();
@@ -334,7 +435,9 @@ ChildProcess::ChildProcess(const std::filesystem::path& executable, const std::v
   ::close(stdin_pipe[0]);
   ::close(stdout_pipe[1]);
   process_id_ = static_cast<std::uint32_t>(pid);
-  stdout_read_ = reinterpret_cast<void*>(static_cast<std::intptr_t>(stdout_pipe[0]));
+  if (output_readable) {
+    stdout_read_ = reinterpret_cast<void*>(static_cast<std::intptr_t>(stdout_pipe[0]));
+  }
   stdin_write_ = reinterpret_cast<void*>(static_cast<std::intptr_t>(stdin_pipe[1]));
 }
 
@@ -378,8 +481,10 @@ bool ChildProcess::fill_buffer() {
     return false;
   }
   char buffer[512];
-  const ssize_t read = ::read(static_cast<int>(reinterpret_cast<std::intptr_t>(stdout_read_)), buffer,
-                              sizeof(buffer));
+  ssize_t read = 0;
+  do {
+    read = ::read(static_cast<int>(reinterpret_cast<std::intptr_t>(stdout_read_)), buffer, sizeof(buffer));
+  } while (read < 0 && errno == EINTR);
   if (read <= 0) {
     return false;
   }
@@ -426,6 +531,9 @@ void ChildProcess::write_line(const std::string& line) {
   std::size_t offset = 0;
   while (offset < text.size()) {
     const ssize_t written = ::write(descriptor, text.data() + offset, text.size() - offset);
+    if (written < 0 && errno == EINTR) {
+      continue;
+    }
     if (written <= 0) {
       throw Failure("could not write to the child's standard input");
     }
@@ -440,6 +548,13 @@ void ChildProcess::close_stdin() noexcept {
   }
 }
 
+void ChildProcess::close_stdout() noexcept {
+  if (stdout_read_ != nullptr) {
+    ::close(static_cast<int>(reinterpret_cast<std::intptr_t>(stdout_read_)));
+    stdout_read_ = nullptr;
+  }
+}
+
 void ChildProcess::terminate() {
   if (!reaped_ && process_id_ != 0) {
     ::kill(static_cast<pid_t>(process_id_), SIGKILL);
@@ -451,7 +566,8 @@ int ChildProcess::wait() {
     return exit_code_;
   }
   int status = 0;
-  ::waitpid(static_cast<pid_t>(process_id_), &status, 0);
+  while (::waitpid(static_cast<pid_t>(process_id_), &status, 0) < 0 && errno == EINTR) {
+  }
   exit_code_ = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
   exited_ = true;
   reaped_ = true;

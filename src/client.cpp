@@ -23,7 +23,7 @@ namespace detail {
 class ClientCore {
  public:
   explicit ClientCore(const ClientOptions& options)
-      : max_frame_payload_bytes_(options.max_frame_payload_bytes), socket_(net::connect_to(options.host, options.port)) {
+      : max_frame_payload_bytes_(checked_bound(options)), socket_(net::connect_to(options.host, options.port)) {
     HelloPayload hello;
     hello.protocol_version = static_cast<std::uint16_t>(protocol_version);
     hello.max_frame_payload_bytes = static_cast<std::uint16_t>(max_frame_payload_bytes_);
@@ -50,6 +50,7 @@ class ClientCore {
     endpoint_.protocol_version_ = handshake.protocol_version;
     if (!handshake.domain.empty()) {
       endpoint_.domain_ = FacilityAuthorityDomainId::from_trusted(handshake.domain);
+      domain_ = endpoint_.domain_;
     }
     if (handshake.domain_instance != 0) {
       endpoint_.domain_instance_ = DomainInstanceNumber::from_trusted(handshake.domain_instance);
@@ -84,13 +85,22 @@ class ClientCore {
   }
 
   Result<AuthorityGrantView> acquire_authority(AcquireAuthorityRequest request) {
+    if (domain_.empty()) {
+      // The connection is older than the domain. The token of the grant names the
+      // domain, so it has to be known before the authority commits the grant.
+      const Result<AuthorityStatus> current = status();
+      if (!current.has_value()) {
+        return current.rejection();
+      }
+      domain_ = current.value().domain();
+    }
     const Frame response = exchange(MessageType::AcquireAuthorityRequest, encode_acquire_request(request));
     if (auto rejection = check_error(response)) {
       return *rejection;
     }
     require_type(response, MessageType::AcquireAuthorityResponse);
     const GrantData grant = decode_acquire_response(response.payload());
-    Result<AuthorityGrantView> view = to_grant_view(grant, endpoint_.domain_);
+    Result<AuthorityGrantView> view = to_grant_view(grant, domain_);
     if (!view.has_value()) {
       return view.rejection();
     }
@@ -265,6 +275,13 @@ class ClientCore {
   }
 
  private:
+  [[nodiscard]] static std::size_t checked_bound(const ClientOptions& options) {
+    if (options.max_frame_payload_bytes == 0 || options.max_frame_payload_bytes > max_frame_payload_bytes) {
+      throw EpochError(ErrorCode::InvalidOption, "frame payload bound is outside its permitted range");
+    }
+    return options.max_frame_payload_bytes;
+  }
+
   [[nodiscard]] ValidationOutcome validate(MessageType request_type, MessageType response_type,
                                            const std::string& token, const ScopeName& scope) {
     ValidateRequestPayload request;
@@ -306,35 +323,47 @@ class ClientCore {
     if (!socket_.valid()) {
       throw EpochError(ErrorCode::SocketClosed, "the connection to the authority is closed");
     }
-    const std::uint64_t request_id = ++request_count_;
+    const std::uint64_t request_id = last_request_id_ + 1;
 
     Frame request = make_frame(type, request_id, payload);
     std::vector<std::byte> bytes;
     const Status encoded = encode_frame(request, bytes, max_frame_payload_bytes_);
     if (!encoded.has_value()) {
-      throw EpochError(encoded.rejection());
+      throw EpochError(encoded.rejection());  // nothing was sent; the connection stays usable
     }
+
+    last_request_id_ = request_id;
+    try {
+      Frame response = transact(bytes, request_id);
+      if (response.header().request_id == request_id) {
+        ++request_count_;
+      } else {
+        socket_.close();  // the runtime ended the connection and said why
+      }
+      return response;
+    } catch (...) {
+      // What still arrives on this connection cannot be told apart from the
+      // answer of a later request.
+      socket_.close();
+      throw;
+    }
+  }
+
+  [[nodiscard]] Frame transact(const std::vector<std::byte>& bytes, std::uint64_t request_id) {
     socket_.send_all(std::span<const std::byte>(bytes));
 
-    std::vector<std::byte> header_bytes(frame_header_bytes);
-    if (!socket_.recv_exact(std::span<std::byte>(header_bytes))) {
+    std::vector<std::byte> frame_bytes(frame_header_bytes);
+    if (!socket_.recv_exact(std::span<std::byte>(frame_bytes))) {
       throw EpochError(ErrorCode::SocketClosed, "the authority closed the connection before answering");
     }
-    const std::uint32_t declared_length =
-        static_cast<std::uint32_t>(static_cast<unsigned char>(header_bytes[20])) |
-        (static_cast<std::uint32_t>(static_cast<unsigned char>(header_bytes[21])) << 8) |
-        (static_cast<std::uint32_t>(static_cast<unsigned char>(header_bytes[22])) << 16) |
-        (static_cast<std::uint32_t>(static_cast<unsigned char>(header_bytes[23])) << 24);
-    if (declared_length > max_frame_payload_bytes_) {
-      throw EpochError(ErrorCode::FrameTooLarge, "the authority declared a payload of " +
-                                                    std::to_string(declared_length) + " bytes");
+    const Result<FrameHeader> header =
+        decode_frame_header(std::span<const std::byte>(frame_bytes), max_frame_payload_bytes_);
+    if (!header.has_value()) {
+      throw EpochError(header.rejection());
     }
-
-    std::vector<std::byte> frame_bytes(frame_header_bytes + declared_length);
-    std::copy(header_bytes.begin(), header_bytes.end(), frame_bytes.begin());
-    if (declared_length > 0) {
-      std::span<std::byte> body(frame_bytes.data() + frame_header_bytes, declared_length);
-      if (!socket_.recv_exact(body)) {
+    if (header.value().payload_length > 0) {
+      frame_bytes.resize(frame_header_bytes + header.value().payload_length);
+      if (!socket_.recv_exact(std::span<std::byte>(frame_bytes).subspan(frame_header_bytes))) {
         throw EpochError(ErrorCode::FrameTruncated, "the authority closed the connection inside a frame");
       }
     }
@@ -343,10 +372,14 @@ class ClientCore {
     if (!decoded.has_value()) {
       throw EpochError(decoded.rejection());
     }
-    if (decoded.value().header().request_id != request_id) {
+    // An error with the identifier 0 is about the connection itself: refused at
+    // the connection bound, stopping, or a frame the runtime could not accept.
+    const FrameHeader& answered = decoded.value().header();
+    const bool ends_connection = answered.request_id == 0 && answered.type == MessageType::ErrorResponse;
+    if (answered.request_id != request_id && !ends_connection) {
       throw EpochError(ErrorCode::RequestIdMismatch,
-                       "the response answers request " + std::to_string(decoded.value().header().request_id) +
-                           " while " + std::to_string(request_id) + " was outstanding");
+                       "the response answers request " + std::to_string(answered.request_id) + " while " +
+                           std::to_string(request_id) + " was outstanding");
     }
     return decoded.move_value();
   }
@@ -363,6 +396,10 @@ class ClientCore {
   std::size_t max_frame_payload_bytes_ = max_frame_payload_bytes;
   net::Socket socket_;
   AuthorityEndpointInfo endpoint_;
+  /// The domain of the authority once it is known; the handshake of a store
+  /// without a domain names none.
+  FacilityAuthorityDomainId domain_;
+  std::uint64_t last_request_id_ = 0;
   std::uint64_t request_count_ = 0;
 };
 

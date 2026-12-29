@@ -20,6 +20,8 @@
 
 #include "control_plane_epoch/error.hpp"
 
+#include "control_plane_epoch/digest.hpp"
+
 namespace dccp::epoch::detail {
 
 [[nodiscard]] bool path_exists(const std::filesystem::path& path);
@@ -65,6 +67,17 @@ void sync_directory(const std::filesystem::path& path) noexcept;
 /// Replaces characters that cannot appear in a file name so that a damaged
 /// file's content-addressed quarantine name is always valid.
 [[nodiscard]] std::string sanitize_file_name_component(std::string_view text);
+
+/// The path as UTF-8, whatever the code page of the process holds.
+[[nodiscard]] std::string path_text(const std::filesystem::path& path);
+
+/// The name in front of ".tmp.<pid>.<counter>" when the file name was made by
+/// next_temp_name(), and nothing for every other name.
+[[nodiscard]] std::optional<std::filesystem::path> temp_name_base(const std::filesystem::path& file_name);
+
+/// Copies a file of any size to a new file and flushes it. Returns the digest of
+/// the copied bytes.
+[[nodiscard]] Sha256Digest copy_file_flushed(const std::filesystem::path& source, const std::filesystem::path& target);
 
 }  // namespace dccp::epoch::detail
 

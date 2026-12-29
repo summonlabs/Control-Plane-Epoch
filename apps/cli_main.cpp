@@ -7,11 +7,16 @@
 // writer lock and are therefore refused while a runtime holds it, and they face
 // exactly the same authority checks as any other consumer: every mutation needs
 // a sponsoring token that the authority issued.
-#include <cstdlib>
+#include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
+#include <vector>
 
 #include "control_plane_epoch/control_plane_epoch.hpp"
 
@@ -43,10 +48,115 @@ constexpr const char* kUsage =
     "             --sponsor TOKEN [--reason R] [--source ID]\n"
     "  validate   --store DIR --token TEXT --scope NAME [--class mutation|observation]\n";
 
+/// One command: the options it needs and the options it may have.
+struct Command {
+  std::string_view name;
+  std::vector<std::string_view> required;
+  std::vector<std::string_view> optional;
+};
+
+[[nodiscard]] Command find_command(const std::string& name) {
+  const std::vector<Command> commands{
+      {"status", {"store"}, {}},
+      {"verify", {"store"}, {}},
+      {"controllers", {"store"}, {"from", "limit"}},
+      {"grants", {"store"}, {"from", "limit"}},
+      {"history", {"store"}, {"from", "limit"}},
+      {"revocations", {"store"}, {"from", "limit"}},
+      {"recovery", {"store"}, {"recovery-policy", "asserted-epoch-floor"}},
+      {"inspect-token", {}, {"token", "token-file"}},
+      {"snapshot", {"store", "out"}, {}},
+      {"init", {"store", "domain", "root", "scopes"}, {"source", "note"}},
+      {"root-authority", {"store"}, {"source", "note"}},
+      {"register", {"store", "controller"}, {"source", "note"}},
+      {"grant",
+       {"store", "controller", "incarnation", "scopes"},
+       {"sponsor", "sponsor-file", "class", "source", "note"}},
+      {"advance", {"store", "expected-epoch"}, {"sponsor", "sponsor-file", "reason", "source", "note"}},
+      {"revoke",
+       {"store", "target", "controller"},
+       {"through", "grant", "sponsor", "sponsor-file", "reason", "source", "note"}},
+      {"validate", {"store", "scope"}, {"token", "token-file", "class"}},
+  };
+  for (const Command& command : commands) {
+    if (command.name == name) {
+      return command;
+    }
+  }
+  throw cpe_app::UsageError("unknown command '" + name + "'");
+}
+
+/// Checks the whole command line before the store is touched, so that a wrong
+/// one neither takes the writer lock nor leaves a directory behind.
+void check_command_line(const cpe_app::Arguments& arguments, const std::string& name) {
+  const Command command = find_command(name);
+  arguments.expect(command.required, command.optional, 1);
+  for (const std::string_view number :
+       {"limit", "asserted-epoch-floor", "expected-epoch", "through", "grant"}) {
+    (void)arguments.get_unsigned(number);
+  }
+  if (name != "controllers") {
+    (void)arguments.get_unsigned("from");
+  }
+  if (arguments.has("scopes")) {
+    (void)arguments.require_list("scopes");
+  }
+  if ((name == "inspect-token" || name == "validate") && !arguments.at_most_one_of("token", "token-file")) {
+    throw cpe_app::UsageError("option --token is required");
+  }
+  if ((name == "grant" || name == "advance" || name == "revoke") &&
+      !arguments.at_most_one_of("sponsor", "sponsor-file")) {
+    throw cpe_app::UsageError("option --sponsor is required");
+  }
+  if (name == "revoke") {
+    cpe_app::check_revocation_target(arguments, arguments.require("target"));
+  }
+}
+
+/// Refuses a store that holds no authority domain without creating anything, so
+/// that a wrong --store path stays what it is.
+void require_store(const std::filesystem::path& directory) {
+  using namespace dccp::epoch;
+  if (cpe_app::store_present(directory)) {
+    return;
+  }
+  std::error_code error;
+  if (!std::filesystem::exists(directory, error)) {
+    throw EpochError(ErrorCode::StoreNotFound, "the store directory does not exist");
+  }
+  throw EpochError(ErrorCode::StoreNotInitialized, "the authority domain has not been initialized yet");
+}
+
+/// A snapshot is a copy. It never takes the place of a file the store it was read
+/// from depends on, which a running authority may be using.
+void refuse_store_file(const std::filesystem::path& store, const std::filesystem::path& out) {
+  using dccp::epoch::StoreLayout;
+  std::error_code error;
+  const std::filesystem::path directory = out.has_parent_path() ? out.parent_path() : std::filesystem::path(".");
+  const bool inside = std::filesystem::equivalent(directory, store, error);
+  for (const std::string_view name :
+       {StoreLayout::lock_file, StoreLayout::snapshot_file, StoreLayout::previous_snapshot_file,
+        StoreLayout::floor_file, StoreLayout::quarantine_directory}) {
+    const std::filesystem::path owned = store / std::string(name);
+    if ((inside && out.filename() == owned.filename()) || std::filesystem::equivalent(out, owned, error)) {
+      throw cpe_app::UsageError("--out names " + std::string(name) + " of the store itself");
+    }
+  }
+}
+
+template <class Token>
+void print_token(const Token& token) {
+  std::cout << "token domain=" << token.domain().to_string()
+            << " class=" << dccp::epoch::authority_class_token(token.authority_class())
+            << " epoch=" << token.epoch().to_string() << " controller=" << token.controller().to_string()
+            << " incarnation=" << token.incarnation().to_hex() << " grant=" << token.grant().to_string()
+            << " scopes=" << token.scopes().to_string() << " fencing=" << token.fencing_token().to_hex() << '\n';
+}
+
 [[nodiscard]] dccp::epoch::StoreOpenOptions open_options(const cpe_app::Arguments& arguments,
                                                          dccp::epoch::StoreOpenMode mode) {
   dccp::epoch::StoreOpenOptions options;
-  options.directory = arguments.require("store");
+  options.directory = cpe_app::Arguments::path_of(arguments.require("store"));
   options.mode = mode;
   if (const auto policy = arguments.get("recovery-policy"); policy.has_value()) {
     dccp::epoch::Result<dccp::epoch::RecoveryPolicy> parsed = dccp::epoch::parse_recovery_policy(*policy);
@@ -96,22 +206,21 @@ void print_revocation(const dccp::epoch::RevocationRecord& record) {
   std::cout << "  provenance " << record.provenance().to_string() << '\n';
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
+int run(int argc, const char* const* argv) {
   using namespace dccp::epoch;
 
   try {
-    const cpe_app::Arguments arguments = cpe_app::Arguments::parse(argc, argv);
+    const cpe_app::Arguments arguments = cpe_app::Arguments::from_command_line(argc, argv);
     if (arguments.has("help") || arguments.positionals().empty()) {
       std::cout << kUsage;
-      return arguments.positionals().empty() ? cpe_app::exit_usage : cpe_app::exit_ok;
+      return arguments.has("help") ? cpe_app::exit_ok : cpe_app::exit_usage;
     }
     const std::string command = arguments.positionals().front();
+    check_command_line(arguments, command);
 
     // -- read-only inspection ------------------------------------------------
     if (command == "verify") {
-      const StoreInspection inspection = inspect_store(arguments.require("store"));
+      const StoreInspection inspection = inspect_store(cpe_app::Arguments::path_of(arguments.require("store")));
       std::cout << "store " << inspection.to_string() << '\n';
       for (const std::string& problem : inspection.problems()) {
         std::cout << "problem " << problem << '\n';
@@ -125,8 +234,19 @@ int main(int argc, char** argv) {
       // while the inspecting default stays read-only and never repairs.
       const std::optional<std::string> policy = arguments.get("recovery-policy");
       const bool repairing = policy.has_value() && *policy != "refuse-on-damage";
-      ControlPlaneEpochAuthority authority(open_options(arguments, repairing ? StoreOpenMode::ReadWrite
-                                                                            : StoreOpenMode::ReadOnly));
+      const StoreOpenOptions options =
+          open_options(arguments, repairing ? StoreOpenMode::ReadWrite : StoreOpenMode::ReadOnly);
+      // A repair needs something to repair. Only a domain whose store is lost
+      // completely starts again from nothing, and only with the asserted epoch.
+      if (options.recovery_policy == RecoveryPolicy::AdoptPreviousGeneration) {
+        require_store(options.directory);
+      } else if (repairing && !options.asserted_epoch_floor.has_value() &&
+                 !cpe_app::store_present(options.directory)) {
+        throw EpochError(ErrorCode::AssertedEpochFloorRequired,
+                         "no durable epoch floor is readable; reinitializing requires an explicit operator assertion "
+                         "of the highest epoch issued");
+      }
+      ControlPlaneEpochAuthority authority(options);
       std::cout << "recovery " << authority.recovery().to_string() << '\n';
       return cpe_app::exit_ok;
     }
@@ -135,24 +255,27 @@ int main(int argc, char** argv) {
       const std::string text = arguments.has("token") ? arguments.require("token")
                                                       : cpe_app::Arguments::read_argument_file(
                                                             arguments.require("token-file"));
-      Result<MutationAuthority> token = MutationAuthority::parse(text);
-      if (!token.has_value()) {
+      const Result<MutationAuthority> token = MutationAuthority::parse(text);
+      if (token.has_value()) {
+        print_token(token.value());
+        return cpe_app::exit_ok;
+      }
+      if (token.code() != ErrorCode::AuthorityClassMismatch) {
         return cpe_app::report_rejection(token.rejection());
       }
-      std::cout << "token domain=" << token.value().domain().to_string()
-                << " class=" << authority_class_token(token.value().authority_class())
-                << " epoch=" << token.value().epoch().to_string()
-                << " controller=" << token.value().controller().to_string()
-                << " incarnation=" << token.value().incarnation().to_hex()
-                << " grant=" << token.value().grant().to_string()
-                << " scopes=" << token.value().scopes().to_string()
-                << " fencing=" << token.value().fencing_token().to_hex() << '\n';
+      const Result<ObservationAuthority> observation = ObservationAuthority::parse(text);
+      if (!observation.has_value()) {
+        return cpe_app::report_rejection(observation.rejection());
+      }
+      print_token(observation.value());
       return cpe_app::exit_ok;
     }
 
     if (command == "snapshot") {
       ControlPlaneEpochAuthority authority(open_options(arguments, StoreOpenMode::ReadOnly));
-      authority.write_snapshot_artifact(arguments.require("out"));
+      const std::filesystem::path out = cpe_app::Arguments::path_of(arguments.require("out"));
+      refuse_store_file(cpe_app::Arguments::path_of(arguments.require("store")), out);
+      authority.write_snapshot_artifact(out);
       std::cout << "snapshot written=" << arguments.require("out") << '\n';
       return cpe_app::exit_ok;
     }
@@ -248,8 +371,6 @@ int main(int argc, char** argv) {
     }
 
     // -- mutating commands ---------------------------------------------------
-    ControlPlaneEpochAuthority authority(open_options(arguments, StoreOpenMode::ReadWrite));
-
     if (command == "init") {
       Result<FacilityAuthorityDomainId> domain =
           FacilityAuthorityDomainId::parse(arguments.require("domain"), "authority domain");
@@ -275,6 +396,7 @@ int main(int argc, char** argv) {
         }
         request.scopes.push_back(parsed.move_value());
       }
+      ControlPlaneEpochAuthority authority(open_options(arguments, StoreOpenMode::ReadWrite));
       const Status initialized = authority.initialize(std::move(request));
       if (!initialized.has_value()) {
         return cpe_app::report_rejection(initialized.rejection());
@@ -285,6 +407,10 @@ int main(int argc, char** argv) {
                 << '\n';
       return cpe_app::exit_ok;
     }
+
+    // Every other command changes a domain that exists.
+    require_store(cpe_app::Arguments::path_of(arguments.require("store")));
+    ControlPlaneEpochAuthority authority(open_options(arguments, StoreOpenMode::ReadWrite));
 
     if (command == "register") {
       Result<ControllerId> controller = ControllerId::parse(arguments.require("controller"), "controller");
@@ -502,8 +628,15 @@ int main(int argc, char** argv) {
       if (!scope.has_value()) {
         return cpe_app::report_rejection(scope.rejection());
       }
-      const bool observation = arguments.has("class") && arguments.require("class") == "observation";
-      if (observation) {
+      AuthorityClass authority_class = AuthorityClass::Mutation;
+      if (arguments.has("class")) {
+        Result<AuthorityClass> parsed = parse_authority_class(arguments.require("class"));
+        if (!parsed.has_value()) {
+          return cpe_app::report_rejection(parsed.rejection());
+        }
+        authority_class = parsed.value();
+      }
+      if (authority_class == AuthorityClass::Observation) {
         Result<ObservationAuthority> token = ObservationAuthority::parse(text);
         if (!token.has_value()) {
           return cpe_app::report_rejection(token.rejection());
@@ -528,3 +661,7 @@ int main(int argc, char** argv) {
     return cpe_app::exit_infrastructure;
   }
 }
+
+}  // namespace
+
+int main(int argc, char** argv) { return cpe_app::finish(run(argc, argv)); }

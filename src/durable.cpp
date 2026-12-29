@@ -2,6 +2,11 @@
 // Durable file primitives.
 #include "durable.hpp"
 
+#include <string>
+#include <span>
+#include <vector>
+#include <optional>
+#include <fstream>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -36,7 +41,7 @@ std::atomic<std::uint64_t> g_temp_counter{0};
 }
 
 [[noreturn]] void throw_file_error(ErrorCode code, const std::filesystem::path& path, std::string reason) {
-  throw EpochError(code, std::move(reason) + " for " + path.string());
+  throw EpochError(code, std::move(reason) + " for " + path_text(path));
 }
 
 #if defined(_WIN32)
@@ -160,6 +165,11 @@ class PosixFd {
 
 #endif
 
+/// The number only: the text of the system is localized.
+[[nodiscard]] std::string describe_system_error(const std::error_code& error) {
+  return "system error " + std::to_string(error.value());
+}
+
 }  // namespace
 
 bool path_exists(const std::filesystem::path& path) {
@@ -176,7 +186,7 @@ void ensure_directories(const std::filesystem::path& path) {
   std::error_code error;
   std::filesystem::create_directories(path, error);
   if (error && !directory_exists(path)) {
-    throw_file_error(ErrorCode::PathInvalid, path, "could not create directory: " + error.message());
+    throw_file_error(ErrorCode::PathInvalid, path, "could not create directory: " + describe_system_error(error));
   }
 }
 
@@ -184,7 +194,7 @@ std::uint64_t file_size_bytes(const std::filesystem::path& path) {
   std::error_code error;
   const auto size = std::filesystem::file_size(path, error);
   if (error) {
-    throw_file_error(ErrorCode::PathInvalid, path, "could not read file size: " + error.message());
+    throw_file_error(ErrorCode::PathInvalid, path, "could not read file size: " + describe_system_error(error));
   }
   return size;
 }
@@ -210,7 +220,7 @@ std::optional<std::vector<std::byte>> read_file_optional(const std::filesystem::
   }
   const auto declared = static_cast<std::uint64_t>(size.QuadPart);
   if (declared > max_bytes) {
-    throw EpochError(ErrorCode::SizeLimitExceeded, "file " + path.string() + " is " + std::to_string(declared) +
+    throw EpochError(ErrorCode::SizeLimitExceeded, "file " + path_text(path) + " is " + std::to_string(declared) +
                                                        " bytes, bound is " + std::to_string(max_bytes));
   }
 
@@ -245,7 +255,7 @@ std::optional<std::vector<std::byte>> read_file_optional(const std::filesystem::
   }
   const auto declared = static_cast<std::uint64_t>(status.st_size);
   if (declared > max_bytes) {
-    throw EpochError(ErrorCode::SizeLimitExceeded, "file " + path.string() + " is " + std::to_string(declared) +
+    throw EpochError(ErrorCode::SizeLimitExceeded, "file " + path_text(path) + " is " + std::to_string(declared) +
                                                        " bytes, bound is " + std::to_string(max_bytes));
   }
   std::vector<std::byte> bytes(static_cast<std::size_t>(declared));
@@ -371,16 +381,16 @@ void atomic_replace(const std::filesystem::path& source, const std::filesystem::
     }
     const unsigned long error = ::GetLastError();
     if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) {
-      throw_file_error(classify_error(error), target, "atomic replace of " + source.string() + " failed");
+      throw_file_error(classify_error(error), target, "atomic replace of " + path_text(source) + " failed");
     }
     ::Sleep(5);
   }
   throw_file_error(ErrorCode::PublishFailed, target,
-                   "atomic replace of " + source.string() + " was denied while the target was held open");
+                   "atomic replace of " + path_text(source) + " was denied while the target was held open");
 #else
   if (::rename(source.c_str(), target.c_str()) != 0) {
     throw_file_error(classify_error(errno), target,
-                     "atomic replace of " + source.string() + " failed: " + describe_system_error(errno));
+                     "atomic replace of " + path_text(source) + " failed: " + describe_system_error(errno));
   }
 #endif
 }
@@ -429,7 +439,69 @@ std::string sanitize_file_name_component(std::string_view text) {
   return sanitized;
 }
 
+std::string path_text(const std::filesystem::path& path) {
+  try {
+    const std::u8string text = path.u8string();
+    return std::string(text.begin(), text.end());
+  } catch (const std::system_error&) {
+    return "(a path without a text form)";
+  }
+}
+
+std::optional<std::filesystem::path> temp_name_base(const std::filesystem::path& file_name) {
+  using Text = std::filesystem::path::string_type;
+  const Text& name = file_name.native();
+  const Text infix = std::filesystem::path(".tmp.").native();
+  const std::size_t split = name.rfind(infix);
+  if (split == Text::npos || split == 0) {
+    return std::nullopt;
+  }
+  std::size_t position = split + infix.size();
+  const auto skip_digits = [&name, &position]() {
+    const std::size_t begin = position;
+    while (position < name.size() && name[position] >= '0' && name[position] <= '9') {
+      ++position;
+    }
+    return position != begin;
+  };
+  if (!skip_digits() || position == name.size() || name[position] != '.') {
+    return std::nullopt;
+  }
+  ++position;
+  if (!skip_digits() || position != name.size()) {
+    return std::nullopt;
+  }
+  return std::filesystem::path(name.substr(0, split));
+}
+
+Sha256Digest copy_file_flushed(const std::filesystem::path& source, const std::filesystem::path& target) {
+  Sha256 hasher;
+  {
+    std::ifstream input(source, std::ios::binary);
+    if (!input) {
+      throw_file_error(ErrorCode::ReadFailed, source, "could not open");
+    }
+    std::ofstream output(target, std::ios::binary | std::ios::trunc);
+    if (!output) {
+      throw_file_error(ErrorCode::TempCreateFailed, target, "could not create");
+    }
+    std::vector<char> buffer(std::size_t{1} << 16);
+    while (input) {
+      input.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+      const std::streamsize count = input.gcount();
+      hasher.update(std::as_bytes(std::span<const char>(buffer.data(), static_cast<std::size_t>(count))));
+      output.write(buffer.data(), count);
+    }
+    if (input.bad()) {
+      throw_file_error(ErrorCode::ReadFailed, source, "read failed");
+    }
+    output.close();
+    if (!output) {
+      throw_file_error(ErrorCode::WriteFailed, target, "write failed");
+    }
+  }
+  flush_existing_file(target);
+  return hasher.finish();
+}
+
 }  // namespace dccp::epoch::detail
-
-
-

@@ -2,6 +2,8 @@
 // Exclusive writer lock implementation.
 #include "file_lock.hpp"
 
+#include "durable.hpp"
+
 #include "control_plane_epoch/error.hpp"
 
 #if defined(_WIN32)
@@ -41,10 +43,10 @@ WriterLock WriterLock::acquire(const std::filesystem::path& lock_path) {
                                 FILE_ATTRIBUTE_NORMAL, nullptr);
   if (handle == INVALID_HANDLE_VALUE) {
     const unsigned long error = ::GetLastError();
-    const ErrorCode code = (error == ERROR_ACCESS_DENIED)     ? ErrorCode::PermissionDenied
+    const ErrorCode code = (error == ERROR_SHARING_VIOLATION) ? ErrorCode::StoreLocked
                            : (error == ERROR_PATH_NOT_FOUND)  ? ErrorCode::PathInvalid
-                                                              : ErrorCode::StoreLocked;
-    throw EpochError(code, "could not open the store lock file " + lock_path.string() + ": system error " +
+                                                              : ErrorCode::PermissionDenied;
+    throw EpochError(code, "could not open the store lock file " + path_text(lock_path) + ": system error " +
                                std::to_string(error));
   }
 
@@ -54,9 +56,9 @@ WriterLock WriterLock::acquire(const std::filesystem::path& lock_path) {
     ::CloseHandle(handle);
     if (error == ERROR_LOCK_VIOLATION || error == ERROR_IO_PENDING || error == ERROR_SHARING_VIOLATION) {
       throw EpochError(ErrorCode::StoreLocked,
-                       "another process holds the exclusive writer lock on " + lock_path.string());
+                       "another process holds the exclusive writer lock on " + path_text(lock_path));
     }
-    throw EpochError(ErrorCode::PermissionDenied, "could not lock " + lock_path.string() + ": system error " +
+    throw EpochError(ErrorCode::PermissionDenied, "could not lock " + path_text(lock_path) + ": system error " +
                                                       std::to_string(error));
   }
 
@@ -66,10 +68,9 @@ WriterLock WriterLock::acquire(const std::filesystem::path& lock_path) {
 #else
   const int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
   if (fd < 0) {
-    const ErrorCode code = (errno == EACCES || errno == EROFS) ? ErrorCode::PermissionDenied
-                           : (errno == ENOENT || errno == ENOTDIR) ? ErrorCode::PathInvalid
-                                                                   : ErrorCode::StoreLocked;
-    throw EpochError(code, "could not open the store lock file " + lock_path.string() + ": errno " +
+    const ErrorCode code =
+        (errno == ENOENT || errno == ENOTDIR) ? ErrorCode::PathInvalid : ErrorCode::PermissionDenied;
+    throw EpochError(code, "could not open the store lock file " + path_text(lock_path) + ": errno " +
                                std::to_string(errno));
   }
   if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
@@ -77,14 +78,15 @@ WriterLock WriterLock::acquire(const std::filesystem::path& lock_path) {
     ::close(fd);
     if (error == EWOULDBLOCK || error == EAGAIN) {
       throw EpochError(ErrorCode::StoreLocked,
-                       "another process holds the exclusive writer lock on " + lock_path.string());
+                       "another process holds the exclusive writer lock on " + path_text(lock_path));
     }
-    throw EpochError(ErrorCode::PermissionDenied, "could not lock " + lock_path.string() + ": errno " +
+    throw EpochError(ErrorCode::PermissionDenied, "could not lock " + path_text(lock_path) + ": errno " +
                                                       std::to_string(error));
   }
 
   WriterLock lock;
-  lock.handle_ = reinterpret_cast<void*>(static_cast<std::intptr_t>(fd));
+  // One above the descriptor: descriptor 0 is a lock too, and null means none.
+  lock.handle_ = reinterpret_cast<void*>(static_cast<std::intptr_t>(fd) + 1);
   return lock;
 #endif
 }
@@ -99,7 +101,7 @@ void WriterLock::release() noexcept {
   ::UnlockFileEx(handle, 0, 1, 0, &overlapped);
   ::CloseHandle(handle);
 #else
-  const int fd = static_cast<int>(reinterpret_cast<std::intptr_t>(handle_));
+  const int fd = static_cast<int>(reinterpret_cast<std::intptr_t>(handle_) - 1);
   ::flock(fd, LOCK_UN);
   ::close(fd);
 #endif

@@ -82,6 +82,10 @@ class AuthorityStore {
  private:
   AuthorityStore() = default;
 
+  /// Puts the generation back that was live before a commit whose floor could not
+  /// be published. False when the refused generation is still the live file.
+  bool withdraw_generation() noexcept;
+
   StorePaths paths_;
   StoreOpenMode mode_ = StoreOpenMode::ReadWrite;
   RecoveryPolicy policy_ = RecoveryPolicy::RefuseOnDamage;

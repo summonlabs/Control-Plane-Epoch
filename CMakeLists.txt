@@ -54,6 +54,11 @@ option(CONTROL_PLANE_EPOCH_WARNINGS_AS_ERRORS "Treat first-party warnings as err
 option(CONTROL_PLANE_EPOCH_BUILD_PROCESS_TESTS
   "Build the suites that start real authority and controller processes" ON)
 
+# Windows looks for a DLL beside the program, so a shared build keeps them together.
+if(WIN32 AND BUILD_SHARED_LIBS AND NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -133,10 +138,9 @@ control_plane_epoch_apply_warnings(ControlPlaneEpoch)
 
 if(WIN32)
   target_link_libraries(ControlPlaneEpoch PRIVATE ws2_32)
-else()
-  find_package(Threads REQUIRED)
-  target_link_libraries(ControlPlaneEpoch PUBLIC Threads::Threads)
 endif()
+find_package(Threads REQUIRED)
+target_link_libraries(ControlPlaneEpoch PUBLIC Threads::Threads)
 
 # ---------------------------------------------------------------------------
 # Applications

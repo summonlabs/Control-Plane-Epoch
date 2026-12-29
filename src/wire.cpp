@@ -66,6 +66,16 @@ void write_scopes(CanonicalWriter& writer, const std::vector<ScopeName>& scopes)
   }
 }
 
+/// A cursor that names nothing means "from the lowest" to a local consumer, so
+/// it crosses the wire as an absent one instead of as a zero every decoder refuses.
+void write_cursor(CanonicalWriter& writer, const std::optional<std::uint64_t>& cursor) {
+  const std::uint64_t first = cursor.value_or(0);
+  writer.boolean(first != 0);
+  if (first != 0) {
+    writer.u64(first);
+  }
+}
+
 [[nodiscard]] CanonicalReader reader_for(std::span<const std::byte> payload) {
   return CanonicalReader(payload, kWireTextBound);
 }
@@ -73,7 +83,9 @@ void write_scopes(CanonicalWriter& writer, const std::vector<ScopeName>& scopes)
 }  // namespace
 
 void encode_provenance_input(CanonicalWriter& writer, const ProvenanceInput& input) {
-  writer.u32(static_cast<std::uint32_t>(input.kind()));
+  // Provenance that was not supplied crosses as kind 0, which every decoder
+  // refuses: the caller hears a rejection, as from a local authority.
+  writer.u32(input.empty() ? 0u : static_cast<std::uint32_t>(input.kind()));
   writer.text(input.source().view());
   writer.boolean(input.external().has_value());
   if (input.external().has_value()) {
@@ -671,10 +683,7 @@ StatusPayload decode_status(std::span<const std::byte> payload) {
 
 Payload encode_history_request(const HistoryRequestPayload& payload) {
   CanonicalWriter writer(kWireTextBound);
-  writer.boolean(payload.from_sequence.has_value());
-  if (payload.from_sequence.has_value()) {
-    writer.u64(*payload.from_sequence);
-  }
+  write_cursor(writer, payload.from_sequence);
   writer.u64(payload.limit);
   return writer.take();
 }
@@ -685,7 +694,7 @@ HistoryRequestPayload decode_history_request(std::span<const std::byte> payload)
   if (reader.boolean()) {
     result.from_sequence = read_positive(reader, "history start sequence");
   }
-  result.limit = read_positive(reader, "history page limit");
+  result.limit = reader.u64();  // judged by the authority, zero as well as too large
   reader.expect_end();
   return result;
 }
@@ -726,10 +735,7 @@ HistoryResponsePayload decode_history_response(std::span<const std::byte> payloa
 
 Payload encode_revocations_request(const RevocationsRequestPayload& payload) {
   CanonicalWriter writer(kWireTextBound);
-  writer.boolean(payload.from_sequence.has_value());
-  if (payload.from_sequence.has_value()) {
-    writer.u64(*payload.from_sequence);
-  }
+  write_cursor(writer, payload.from_sequence);
   writer.u64(payload.limit);
   return writer.take();
 }
@@ -740,7 +746,7 @@ RevocationsRequestPayload decode_revocations_request(std::span<const std::byte> 
   if (reader.boolean()) {
     result.from_sequence = read_positive(reader, "revocation start sequence");
   }
-  result.limit = read_positive(reader, "revocation page limit");
+  result.limit = reader.u64();  // judged by the authority, zero as well as too large
   reader.expect_end();
   return result;
 }
@@ -781,8 +787,9 @@ RevocationsResponsePayload decode_revocations_response(std::span<const std::byte
 
 Payload encode_controllers_request(const ControllersRequestPayload& payload) {
   CanonicalWriter writer(kWireTextBound);
-  writer.boolean(payload.from_controller.has_value());
-  if (payload.from_controller.has_value()) {
+  const bool from_lowest = !payload.from_controller.has_value() || payload.from_controller->empty();
+  writer.boolean(!from_lowest);
+  if (!from_lowest) {
     writer.text(*payload.from_controller);
   }
   writer.u64(payload.limit);
@@ -795,7 +802,7 @@ ControllersRequestPayload decode_controllers_request(std::span<const std::byte> 
   if (reader.boolean()) {
     result.from_controller = read_identifier(reader, max_identifier_length, "controller cursor");
   }
-  result.limit = read_positive(reader, "controller page limit");
+  result.limit = reader.u64();  // judged by the authority, zero as well as too large
   reader.expect_end();
   return result;
 }
@@ -828,10 +835,7 @@ ControllersResponsePayload decode_controllers_response(std::span<const std::byte
 
 Payload encode_grants_request(const GrantsRequestPayload& payload) {
   CanonicalWriter writer(kWireTextBound);
-  writer.boolean(payload.from_grant.has_value());
-  if (payload.from_grant.has_value()) {
-    writer.u64(*payload.from_grant);
-  }
+  write_cursor(writer, payload.from_grant);
   writer.u64(payload.limit);
   return writer.take();
 }
@@ -842,18 +846,30 @@ GrantsRequestPayload decode_grants_request(std::span<const std::byte> payload) {
   if (reader.boolean()) {
     result.from_grant = read_positive(reader, "grant cursor");
   }
-  result.limit = read_positive(reader, "grant page limit");
+  result.limit = reader.u64();  // judged by the authority, zero as well as too large
   reader.expect_end();
   return result;
 }
 
 Payload encode_grants_response(const GrantsResponsePayload& payload) {
   CanonicalWriter writer(kWireTextBound);
-  writer.u64(payload.total_count);
-  writer.u64(payload.epoch);
-  writer.u32(static_cast<std::uint32_t>(payload.records.size()));
-  for (const GrantData& record : payload.records) {
-    encode_grant(writer, record);
+  try {
+    writer.u64(payload.total_count);
+    writer.u64(payload.epoch);
+    writer.u32(static_cast<std::uint32_t>(payload.records.size()));
+    for (const GrantData& record : payload.records) {
+      encode_grant(writer, record);
+    }
+  } catch (const EpochError& error) {
+    if (error.code() != ErrorCode::DurableLimitsExceeded) {
+      throw;
+    }
+    // Grants with many long scopes are the only records of which a full page can
+    // outgrow a frame. That is a bound of the transport, not of the durable image.
+    throw EpochError(ErrorCode::FrameTooLarge, "a page of " + std::to_string(payload.records.size()) +
+                                                   " grants does not fit into one frame of " +
+                                                   std::to_string(kWireTextBound) +
+                                                   " bytes; a smaller page limit does");
   }
   return writer.take();
 }

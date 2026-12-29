@@ -111,7 +111,8 @@ struct FileEnvelope {
 /// Payload of the durable floor file: the highest generation and epoch that
 /// have been acknowledged as durable, and the digest of the generation they
 /// bound. The digest is zero when the store currently holds no generation, which
-/// is the state a reinitialized store is in until its first commit.
+/// is the state a reinitialized store is in until its first commit. The domain
+/// instance is zero when that store was reinitialized without a readable one.
 struct FloorData {
   std::string domain;
   std::uint64_t domain_instance = 0;
